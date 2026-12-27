@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, ValidationError
@@ -340,6 +341,17 @@ def budget_dependent_result(content: str, artifact: Any, max_chars: int, *, file
     return text, updated
 
 
+def valid_sources(raw_sources: Iterable[Any]) -> Iterator[KnowledgeSource]:
+    """Yield well-formed serialized records whose ID matches their evidence."""
+    for raw in raw_sources:
+        try:
+            source = KnowledgeSource.model_validate(raw)
+        except (ValidationError, TypeError):
+            continue
+        if isinstance(raw, Mapping) and raw.get("id") == source.id:
+            yield source
+
+
 def sources_from_messages(messages: Iterable[Any]) -> list[KnowledgeSource]:
     """Accept native and serialized ToolMessages, never assistant claims.
 
@@ -357,13 +369,7 @@ def sources_from_messages(messages: Iterable[Any]) -> list[KnowledgeSource]:
         raw_sources = artifact.get("knowledge_sources") if isinstance(artifact.get("knowledge_sources"), list) else artifact.get("retrieval_sources")
         if not isinstance(raw_sources, list):
             continue
-        for raw in raw_sources[:100]:
-            try:
-                source = KnowledgeSource.model_validate(raw)
-            except (ValidationError, TypeError):
-                continue
-            if not isinstance(raw, Mapping) or raw.get("id") != source.id:
-                continue
+        for source in valid_sources(raw_sources[:100]):
             if source.excerpt in content and f"#knowledge-source-{source.id}" in content:
                 sources[source.id] = source
     return list(sources.values())[-100:]
@@ -374,14 +380,38 @@ def forward_sources(report: str, raw_sources: Iterable[Any], *, max_total_chars:
     hits = []
     from .contract import RetrievalHit
 
-    for raw in raw_sources:
-        try:
-            source = KnowledgeSource.model_validate(raw)
-        except (ValidationError, TypeError):
-            continue
-        if isinstance(raw, Mapping) and raw.get("id") == source.id and f"#knowledge-source-{source.id}" in report:
+    for source in valid_sources(raw_sources):
+        if f"#knowledge-source-{source.id}" in report:
             hits.append(RetrievalHit(content=source.excerpt, source=source))
     if not hits:
         return prune_sources(report, source_artifact([]))
     evidence, artifact = format_result(RetrievalResult(hits=hits), max_chars_per_chunk=100_000, max_total_chars=max_total_chars)
     return prune_sources(f"{report}\n\nKnowledge evidence:\n{evidence}", artifact)
+
+
+def durable_retrieval_sources(report: str, raw_sources: Iterable[Any], *, max_chars: int) -> dict[str, Any] | None:
+    """Project cited shared evidence into a bounded batch snapshot.
+
+    The report may already be truncated, so only complete references in it
+    select sources. Records always use ``retrieval_sources``, the key that mixed
+    task results use, so ``knowledge_sources`` keeps its native meaning in stored
+    rows. A record that exceeds the JSON budget is omitted whole and counted.
+    """
+    cited = {source.id: source for source in valid_sources(raw_sources) if f"](#knowledge-source-{source.id})" in report}
+    if not cited:
+        return None
+    records: list[dict[str, Any]] = []
+    artifact = {"knowledge_sources_version": ARTIFACT_VERSION, "retrieval_sources": records, "retrieval_sources_omitted_count": len(cited)}
+    # Reserve the largest omission counter and the complete JSON envelope.
+    remaining = max_chars - len(json.dumps(artifact))
+    if remaining < 0:
+        return None
+    for source in cited.values():
+        record = source.model_dump(mode="json", exclude_none=True)
+        cost = len(json.dumps(record, ensure_ascii=False)) + (2 if records else 0)
+        if cost > remaining:
+            continue
+        records.append(record)
+        remaining -= cost
+    artifact["retrieval_sources_omitted_count"] = len(cited) - len(records)
+    return artifact

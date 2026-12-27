@@ -21,6 +21,7 @@ from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
+from deerflow.knowledge.sources import ARTIFACT_VERSION, durable_retrieval_sources, valid_sources
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
@@ -55,6 +56,7 @@ _BROWSER_EVIDENCE_FIELDS = (
     "document_name",
     "text",
 )
+_BROWSER_EXCERPT_MAX_CHARS = 16_000
 
 
 def _submission_digest(request: BatchSubmitRequest) -> str:
@@ -84,15 +86,51 @@ def _submission_digest(request: BatchSubmitRequest) -> str:
     return digest.hexdigest()
 
 
+def _result_evidence(result: Any, report: str, *, max_chars: int) -> dict[str, Any] | None:
+    """Snapshot the native and shared sources that the stored report cites.
+
+    Both formats share one character budget, so a stored row stays bounded.
+    """
+    native = durable_source_artifact(getattr(result, "ai_messages", None) or [], report, max_chars=max_chars)
+    if native is not None:
+        max_chars -= len(json.dumps(native, ensure_ascii=False))
+    shared = durable_retrieval_sources(report, getattr(result, "knowledge_sources", None) or [], max_chars=max_chars)
+    return {**(native or {}), **(shared or {})} or None
+
+
+def _omitted_count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
-    """Project one persisted evidence artifact into the browser contract.
+    """Combine both persisted evidence formats into the browser contract.
+
+    ``retrieval_sources`` is present only for rows that stored shared evidence.
+    """
+    if not isinstance(artifact, dict):
+        return None
+    native = _browser_native_evidence(artifact)
+    raw_shared = artifact.get("retrieval_sources")
+    if artifact.get("knowledge_sources_version") != ARTIFACT_VERSION or not isinstance(raw_shared, list):
+        return native
+    evidence = native or {"version": 1, "sources": [], "omitted_count": 0}
+    captured = list(valid_sources(raw_shared[:100]))
+    shared = [source for source in captured if len(source.excerpt) <= _BROWSER_EXCERPT_MAX_CHARS]
+    read_omissions = max(0, len(raw_shared) - 100) + len(captured) - len(shared)
+    return {
+        **evidence,
+        "retrieval_sources": [source.model_dump(mode="json", exclude_none=True) for source in shared],
+        "omitted_count": evidence["omitted_count"] + _omitted_count(artifact.get("retrieval_sources_omitted_count")) + read_omissions,
+    }
+
+
+def _browser_native_evidence(artifact: dict[str, Any]) -> dict[str, Any] | None:
+    """Project the native RAGFlow snapshot of one persisted artifact.
 
     Durable batch artifacts are already bounded at write time, but this
     projection also protects older or manually repaired rows from exposing
     arbitrary JSON fields such as provider credentials or execution metadata.
     """
-    if not isinstance(artifact, dict):
-        return None
     payload = artifact.get("knowledge_sources")
     if not isinstance(payload, dict) or payload.get("version") != 1:
         return None
@@ -114,7 +152,7 @@ def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
             continue
         # Keep legacy or manually repaired rows bounded at read time too;
         # write-time limits do not protect this endpoint from old oversized text.
-        if len(source["text"]) > 16_000:
+        if len(source["text"]) > _BROWSER_EXCERPT_MAX_CHARS:
             read_omissions += 1
             continue
         record = {field: source[field] for field in _BROWSER_EVIDENCE_FIELDS}
@@ -122,10 +160,7 @@ def _browser_evidence_snapshot(artifact: object) -> dict[str, Any] | None:
         record["pages"] = sorted({page for page in pages[:100] if isinstance(page, int) and not isinstance(page, bool) and 1 <= page <= 1_000_000}) if isinstance(pages, list) else []
         record["truncated"] = source.get("truncated") is True
         sources.append(record)
-    omitted_count = payload.get("omitted_count", 0)
-    if not isinstance(omitted_count, int) or isinstance(omitted_count, bool) or omitted_count < 0:
-        omitted_count = 0
-    return {"version": 1, "sources": sources, "omitted_count": omitted_count + read_omissions}
+    return {"version": 1, "sources": sources, "omitted_count": _omitted_count(payload.get("omitted_count")) + read_omissions}
 
 
 # Strong references to scheduled registry releases: an event loop keeps only
@@ -1257,11 +1292,7 @@ class SubagentBatchService:
             truncated = len(raw_result) > self._config.max_result_chars
             stored_result = raw_result[: self._config.max_result_chars] if raw_result else None
             preview = raw_result[: self._config.result_preview_max_chars] if raw_result else None
-            result_artifact = durable_source_artifact(
-                getattr(result, "ai_messages", None) or [],
-                stored_result or "",
-                max_chars=self._config.max_result_chars,
-            )
+            result_artifact = _result_evidence(result, stored_result or "", max_chars=self._config.max_result_chars)
             acceptance_verdict = None
             if result.status is SubagentStatus.COMPLETED and item.get("acceptance_criteria"):
                 try:

@@ -1,3 +1,5 @@
+import type { RetrievalSource } from "@/core/citations/sources";
+
 export type SubagentBatchStatus =
   | "queued"
   | "running"
@@ -81,6 +83,8 @@ export type SubagentBatchEvidenceSource = {
 export type SubagentBatchEvidence = {
   version: 1;
   sources: SubagentBatchEvidenceSource[];
+  /** Provider-neutral records; absent when the item stored only native ones. */
+  retrieval_sources?: RetrievalSource[];
   omitted_count: number;
 };
 

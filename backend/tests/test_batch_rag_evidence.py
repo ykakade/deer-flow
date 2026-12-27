@@ -22,6 +22,8 @@ from deerflow.community.ragflow.formatting import format_retrieval_sources
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
+from deerflow.knowledge import KnowledgeSource, RetrievalHit, RetrievalResult, format_result, sources_from_messages
+from deerflow.knowledge.sources import citation, durable_retrieval_sources
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.subagents import batch_service
@@ -49,6 +51,19 @@ def retrieval(*, text="Original evidence", name="knowledge_search"):
     captured = []
     capture_step_message(ToolMessage(content=content, artifact=artifact, name=name, tool_call_id="search", id="message"), captured, set())
     return content, captured
+
+
+def shared_result(*, excerpt="Shared evidence", title="guide.md"):
+    source = KnowledgeSource(provider="lightrag", title=title, excerpt=excerpt)
+    return format_result(RetrievalResult(hits=[RetrievalHit(content=excerpt, source=source)]), max_chars_per_chunk=20_000, max_total_chars=30_000)
+
+
+def shared_retrieval(**kwargs):
+    """Return one shared citation and its records as the executor accumulates them."""
+    content, artifact = shared_result(**kwargs)
+    message = ToolMessage(content=content, artifact=artifact, name="knowledge_search", tool_call_id="shared", id="shared-message")
+    sources = sources_from_messages([message])
+    return citation(sources[0]), [source.model_dump(mode="json", exclude_none=True) for source in sources]
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -162,7 +177,45 @@ async def test_cited_evidence_survives_worker_database_reopen_and_export(env, mo
 
 
 @pytest.mark.asyncio
-async def test_real_subagent_graph_captures_artifact_for_durable_export(env, monkeypatch, tmp_path):
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_shared_evidence_survives_reopen_in_export_and_browser_detail(env, monkeypatch, mixed):
+    from app.gateway.routers import subagent_batches as router
+
+    cited, expected = shared_retrieval()
+    _, uncited = shared_retrieval(excerpt="Uncited evidence", title="other.md")
+    env.result.result = f"Shared claim {cited}."
+    env.result.knowledge_sources = deepcopy(expected + uncited)
+    native = []
+    if mixed:
+        report, env.result.ai_messages = retrieval()
+        env.result.result += report
+        native = deepcopy(env.result.ai_messages[0]["artifact"]["knowledge_sources"]["sources"])
+    batch = await execute(env)
+    await env.service.stop()
+    await close_engine()
+    await init_engine_from_config(env.db)
+    repo = SubagentBatchRepository(get_session_factory())
+    env.result.ai_messages, env.result.knowledge_sources = [], []
+
+    monkeypatch.setattr(router, "get_current_user", AsyncMock(return_value="user-1"))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(subagent_batch_repo=repo)))
+    response = await router.export_batch_results.__wrapped__(thread_id="thread-1", batch_id=batch["id"], request=request)
+    artifact = json.loads([line async for line in response.body_iterator][0])["result_artifact"]
+    assert artifact["knowledge_sources_version"] == 1
+    assert artifact["retrieval_sources"] == expected
+    assert artifact["retrieval_sources_omitted_count"] == 0
+    assert artifact.get("knowledge_sources", {}).get("sources", []) == native
+
+    service = batch_service.SubagentBatchService(repository=repo, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=SimpleNamespace())
+    detail = await service.read_browser_batch_item(batch_id=batch["id"], user_id="user-1", thread_id="thread-1", position=0)
+    assert detail["evidence"] == {"version": 1, "sources": native, "omitted_count": 0, "retrieval_sources": expected}
+    for user_id, thread_id in (("other", "thread-1"), ("user-1", "other-thread")):
+        assert await service.read_browser_batch_item(batch_id=batch["id"], user_id=user_id, thread_id=thread_id, position=0) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_real_subagent_graph_captures_artifact_for_durable_export(env, monkeypatch, tmp_path, shared):
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
     from langchain_core.tools import StructuredTool
@@ -178,8 +231,11 @@ async def test_real_subagent_graph_captures_artifact_for_durable_export(env, mon
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "graph"))
-    content, messages = retrieval()
-    artifact = messages[0]["artifact"]
+    if shared:
+        content, artifact = shared_result()
+    else:
+        content, messages = retrieval()
+        artifact = messages[0]["artifact"]
 
     class Model(GenericFakeChatModel):
         def bind_tools(self, tools, **kwargs):
@@ -200,7 +256,10 @@ async def test_real_subagent_graph_captures_artifact_for_durable_export(env, mon
         batch = await execute(env)
         row = (await env.repo.list_items(batch["id"], user_id="user-1", include_result=True))[0]
         assert row["status"] == "succeeded"
-        assert row["result_artifact"]["knowledge_sources"]["sources"] == artifact["knowledge_sources"]["sources"]
+        if shared:
+            assert row["result_artifact"]["retrieval_sources"] == artifact["knowledge_sources"]
+        else:
+            assert row["result_artifact"]["knowledge_sources"]["sources"] == artifact["knowledge_sources"]["sources"]
     finally:
         module._shutdown_isolated_subagent_loop()
 
@@ -253,6 +312,34 @@ def test_evidence_budget_keeps_whole_records_and_reports_omissions(max_chars):
     if max_chars in (1000, 1800):
         assert payload["sources"] == [originals[1]]
         assert payload["omitted_count"] == 1
+
+
+@pytest.mark.parametrize("max_chars", [1, 1000, 10_000])
+def test_shared_evidence_budget_keeps_whole_records_and_reports_omissions(max_chars):
+    large_cited, large = shared_retrieval(excerpt='Quoted "evidence" and 中文 ' * 100)
+    small_cited, small = shared_retrieval(excerpt="A small source fits")
+    forged = {**small[0], "excerpt": "Changed under the captured ID"}
+    result = durable_retrieval_sources(large_cited + small_cited, [forged, *large, *small, *small], max_chars=max_chars)
+    if max_chars == 1:
+        assert result is None
+        return
+    assert len(json.dumps(result, ensure_ascii=False)) <= max_chars
+    assert result["retrieval_sources"] == (small if max_chars == 1000 else large + small)
+    assert result["retrieval_sources_omitted_count"] == (max_chars == 1000)
+
+
+def test_native_and_shared_evidence_share_one_row_budget():
+    report, messages = retrieval(text="n" * 500)
+    cited, shared = shared_retrieval(excerpt="s" * 500)
+    result = SimpleNamespace(ai_messages=messages, knowledge_sources=shared)
+    both = batch_service._result_evidence(result, report + cited, max_chars=10_000)
+    size = len(json.dumps(both, ensure_ascii=False))
+    assert len(both["retrieval_sources"]) == len(both["knowledge_sources"]["sources"]) == 1
+    assert batch_service._result_evidence(result, report + cited, max_chars=size) == both
+    tight = batch_service._result_evidence(result, report + cited, max_chars=size - 1)
+    assert tight["knowledge_sources"] == both["knowledge_sources"]
+    assert tight["retrieval_sources"] == [] and tight["retrieval_sources_omitted_count"] == 1
+    assert len(json.dumps(tight, ensure_ascii=False)) < size
 
 
 def test_forwarding_limit_counts_duplicate_omissions_once():
@@ -345,6 +432,23 @@ async def test_report_truncation_selects_only_complete_stored_citations(env):
     row = (await env.repo.list_items(batch["id"], user_id="user-1", include_result=True))[0]
     assert row["result"] == "x" * 1000 and row["result_truncated"] is True
     assert row["result_artifact"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", [0, 1])
+async def test_report_truncation_drops_incomplete_shared_citations(env, cut):
+    cited, sources = shared_retrieval()
+    env.service._config = SubagentBatchesConfig(max_result_chars=1000, result_preview_max_chars=64)
+    # The stored report ends exactly at, or one character before, the closing parenthesis.
+    env.result.result = "x" * (1000 - len(cited) + cut) + cited + " tail"
+    env.result.knowledge_sources = sources
+    batch = await execute(env)
+    row = (await env.repo.list_items(batch["id"], user_id="user-1", include_result=True))[0]
+    assert row["result_truncated"] is True
+    if cut:
+        assert row["result_artifact"] is None
+    else:
+        assert row["result_artifact"]["retrieval_sources"] == sources
 
 
 @pytest.mark.asyncio

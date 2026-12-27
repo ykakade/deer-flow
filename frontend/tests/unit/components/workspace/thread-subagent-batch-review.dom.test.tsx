@@ -386,6 +386,57 @@ describe("stored batch result review", () => {
     expect(detailRequests()).toBe(1);
   });
 
+  it("shows provider-neutral evidence next to native evidence and links its citation", async () => {
+    const id = "c".repeat(32);
+    detail = {
+      ...detail,
+      report: `Shared claim [citation:guide.md](#knowledge-source-${id}). Lost claim [citation:gone.md](#knowledge-source-${"d".repeat(32)}).`,
+      evidence: {
+        ...detail.evidence!,
+        retrieval_sources: [
+          {
+            id,
+            provider: "lightrag",
+            title: "guide.md",
+            excerpt: "Shared captured excerpt",
+          },
+        ],
+      },
+    };
+    const t = await openReview();
+    expect(await screen.findByText("Shared captured excerpt")).toBeDefined();
+    expect(screen.getByText("lightrag")).toBeDefined();
+    expect(screen.getByText("First captured excerpt")).toBeDefined();
+    expect(screen.queryByText(t.noEvidence)).toBeNull();
+    fireEvent.pointerEnter(screen.getByRole("button", { name: "guide.md" }), {
+      pointerType: "mouse",
+    });
+    await waitFor(() =>
+      expect(screen.getAllByText("Shared captured excerpt")).toHaveLength(2),
+    );
+    expect(screen.queryByRole("button", { name: "gone.md" })).toBeNull();
+    expect(detailRequests()).toBe(1);
+  });
+
+  it("shows provider-neutral evidence when the item has no native evidence", async () => {
+    detail.evidence = {
+      version: 1,
+      sources: [],
+      omitted_count: 0,
+      retrieval_sources: [
+        {
+          id: "c".repeat(32),
+          provider: "lightrag",
+          title: "guide.md",
+          excerpt: "Shared captured excerpt",
+        },
+      ],
+    };
+    const t = await openReview();
+    expect(await screen.findByText("Shared captured excerpt")).toBeDefined();
+    expect(screen.queryByText(t.noEvidence)).toBeNull();
+  });
+
   for (const locale of ["en-US", "zh-CN"] as const) {
     it(`shows omitted evidence even with no retained sources in ${locale}`, async () => {
       detail.evidence = { version: 1, sources: [], omitted_count: 3 };

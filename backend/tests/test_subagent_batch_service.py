@@ -274,6 +274,19 @@ def test_browser_evidence_counts_valid_captured_excerpt_filtered_at_read():
     assert service_module._browser_evidence_snapshot(persisted) == {"version": 1, "sources": [], "omitted_count": 1}
 
 
+def test_browser_evidence_validates_and_bounds_shared_rows():
+    from deerflow.knowledge import KnowledgeSource
+
+    def record(excerpt):
+        return KnowledgeSource(provider="lightrag", title="guide.md", excerpt=excerpt).model_dump(mode="json", exclude_none=True)
+
+    valid = record("x" * 16_000)
+    rows = [{**valid, "secret": "must not escape"}, record("x" * 16_001), {**record("Original"), "excerpt": "Changed under the captured ID"}, "malformed"]
+    artifact = {"knowledge_sources_version": 1, "retrieval_sources": rows, "retrieval_sources_omitted_count": 2}
+    assert service_module._browser_evidence_snapshot(artifact) == {"version": 1, "sources": [], "omitted_count": 3, "retrieval_sources": [valid]}
+    assert service_module._browser_evidence_snapshot({**artifact, "knowledge_sources_version": 2}) is None
+
+
 @pytest.mark.parametrize("persisted_omissions", [0, 3])
 def test_browser_evidence_source_cap_preserves_omissions(persisted_omissions):
     source = {"id": "a" * 32 + "-1", "provider": "ragflow", "dataset_id": "kb", "document_id": "doc", "chunk_id": "chunk", "dataset_name": "KB", "document_name": "Manual", "text": "Excerpt", "pages": [], "truncated": False}

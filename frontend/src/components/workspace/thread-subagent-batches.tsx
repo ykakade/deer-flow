@@ -12,7 +12,7 @@ import {
   LoaderCircleIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ComponentProps } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,7 +33,12 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { CitationLink } from "@/components/workspace/citations/citation-link";
+import {
+  KnowledgeCitation,
+  KnowledgeEvidence,
+} from "@/components/workspace/citations/knowledge-citation";
 import { KnowledgeSourcesProvider } from "@/components/workspace/citations/knowledge-source";
+import { retrievalSourceId } from "@/core/citations/sources";
 import { useSubagentBatchesCapability } from "@/core/features";
 import { useI18n } from "@/core/i18n/hooks";
 import {
@@ -457,6 +462,22 @@ function BatchItemDetail({ detail }: { detail: SubagentBatchItemDetail }) {
       ] as unknown as Message[],
     [evidence],
   );
+  const retrievalSources = evidence?.retrieval_sources;
+  const reportComponents = useMemo(
+    () =>
+      toStreamdownComponents({
+        a: (props: ComponentProps<"a">) => {
+          const id = retrievalSourceId(props.href);
+          const source = retrievalSources?.find((item) => item.id === id);
+          return source ? (
+            <KnowledgeCitation source={source} />
+          ) : (
+            <CitationLink {...props} />
+          );
+        },
+      }),
+    [retrievalSources],
+  );
   return (
     <KnowledgeSourcesProvider messages={citationMessages}>
       <div className="space-y-4 text-sm">
@@ -493,7 +514,7 @@ function BatchItemDetail({ detail }: { detail: SubagentBatchItemDetail }) {
           <div className="bg-muted/40 max-h-72 overflow-y-auto rounded-md p-3">
             {detail.report ? (
               <SafeStreamdown
-                components={toStreamdownComponents({ a: CitationLink })}
+                components={reportComponents}
                 className="prose prose-sm dark:prose-invert max-w-none"
               >
                 {detail.report}
@@ -510,7 +531,8 @@ function BatchItemDetail({ detail }: { detail: SubagentBatchItemDetail }) {
         </section>
         <section>
           <h3 className="mb-2 font-medium">{t.subagentBatches.evidence}</h3>
-          {!evidence || evidence.sources.length === 0 ? (
+          {!evidence ||
+          evidence.sources.length + (retrievalSources?.length ?? 0) === 0 ? (
             <p className="text-muted-foreground text-xs">
               {t.subagentBatches.noEvidence}
             </p>
@@ -532,6 +554,14 @@ function BatchItemDetail({ detail }: { detail: SubagentBatchItemDetail }) {
                       {t.subagentBatches.pagesLabel}: {source.pages.join(", ")}
                     </p>
                   )}
+                </article>
+              ))}
+              {retrievalSources?.map((source) => (
+                <article
+                  className="border-border rounded-md border p-2"
+                  key={source.id}
+                >
+                  <KnowledgeEvidence source={source} />
                 </article>
               ))}
             </div>

@@ -270,8 +270,10 @@ Other results use the existing citation pruning.
 Subagents accumulate at most 100 validated sources across values frames before
 terminal publication, surviving compaction. Ordinary `task` forwards only
 sources whose handles appear in the child report, with a bounded evidence
-appendix. Existing native RAGFlow durable batch forwarding is retained;
-shared-contract durable batch forwarding is outside this phase.
+appendix. Durable batches store the native and shared sources that the stored
+report cites, without the appendix. Shared records always use `retrieval_sources`
+there, so `knowledge_sources` in a stored row is only ever a native snapshot. See
+[delegation behavior](../../docs/guide/subagents.md#delegation-behavior).
 The accumulator scans only the changed history suffix, restarting at changed
 prefixes after compaction; null messages are treated as empty frames. The
 frontend caches validation by immutable message object in a WeakMap, so repeated
