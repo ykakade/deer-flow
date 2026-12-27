@@ -23,7 +23,7 @@ from deerflow.agents.middlewares.mcp_routing_middleware import McpRoutingMiddlew
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.tools.builtins.tool_search import assemble_deferred_tools, build_mcp_routing_middleware, get_mcp_routing_hints_prompt_section
-from deerflow.tools.mcp_metadata import MCP_TOOL_METADATA_KEY, MCP_TOOL_ROUTING_METADATA_KEY, get_mcp_routing, tag_mcp_routing, tag_mcp_tool
+from deerflow.tools.mcp_metadata import MCP_TOOL_METADATA_KEY, MCP_TOOL_ROUTING_METADATA_KEY, get_mcp_routing, get_mcp_tool_name, tag_mcp_routing, tag_mcp_tool
 
 
 class _Args(BaseModel):
@@ -453,6 +453,7 @@ async def test_get_mcp_tools_tags_effective_routing_metadata(transport: str):
         tools = await get_mcp_tools()
 
     routing = get_mcp_routing(tools[0])
+    assert get_mcp_tool_name(tools[0]) == "query"
     assert routing is not None
     assert routing["priority"] == 100
     assert routing["keywords"] == ["查库"]

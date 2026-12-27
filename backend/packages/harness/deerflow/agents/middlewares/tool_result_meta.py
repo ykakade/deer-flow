@@ -16,8 +16,10 @@ from langgraph.types import Command
 
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform, read_tool_transforms
 from deerflow.utils.bash_exit import BASH_TOOL_NAMES, bash_exit_status
+from deerflow.utils.raw_tool_result import raw_tool_result_reference
 
 TOOL_META_KEY = "deerflow_tool_meta"
+_RAW_RESULT_REFERENCE_TRANSFORM = "raw_result_reference"
 PROGRESS_GUARD_ERROR_TYPE = "blocked_by_progress_guard"
 
 ToolResultStatus = Literal["success", "error", "partial_success"]
@@ -51,30 +53,50 @@ class _ModelToolResultText(str):
     """Request-local encoding marker; copied or persisted text is never trusted."""
 
 
+def _append_raw_result_reference(message: ToolMessage) -> ToolMessage:
+    """Append the saved-file reference to a result that gets no JSON envelope."""
+    if any(entry["kind"] == _RAW_RESULT_REFERENCE_TRANSFORM for entry in read_tool_transforms(message)):
+        return message
+    reference = raw_tool_result_reference(message)
+    if reference is None:
+        return message
+    text = json.dumps({"raw_result_file": reference}, ensure_ascii=False)
+    content = f"{message.content}\n\n{text}" if isinstance(message.content, str) else [*message.content, {"type": "text", "text": text}]
+    kwargs = dict(message.additional_kwargs or {})
+    append_tool_transform(kwargs, _RAW_RESULT_REFERENCE_TRANSFORM, by="ToolErrorHandlingMiddleware")
+    return message.model_copy(update={"content": content, "additional_kwargs": kwargs})
+
+
 def tool_result_for_model(message: ToolMessage) -> ToolMessage:
     """Expose reported execution status separately from textual result data.
 
     Provider serializers drop additional_kwargs (and often ToolMessage.status).
     Project only validated status/source fields, never arbitrary metadata or
     artifacts. Keep the original message for checkpoints, UI and receipt hashes.
-    Legacy content-analysis stamps and native multimodal blocks pass through.
+    Legacy content-analysis stamps and native multimodal blocks pass through,
+    apart from the reference to a saved exact result.
     """
-    if not isinstance(message.content, str) or isinstance(message.content, _ModelToolResultText):
+    if isinstance(message.content, _ModelToolResultText):
         return message
+    if not isinstance(message.content, str):
+        return _append_raw_result_reference(message)
     meta = (message.additional_kwargs or {}).get(TOOL_META_KEY)
     if not isinstance(meta, dict):
-        return message
+        return _append_raw_result_reference(message)
     status, source = meta.get("status"), meta.get("source")
     if not isinstance(status, str) or status not in get_args(ToolResultStatus):
-        return message
+        return _append_raw_result_reference(message)
     if not isinstance(source, str) or source not in {"tool_return", "exception", "progress_middleware"}:
-        return message
+        return _append_raw_result_reference(message)
     envelope = {TOOL_META_KEY: {"status": status, "source": source}, "content": message.content}
     # A successful invocation can subsequently have its visible text shortened
     # by a budget wrapper. Expose that fact separately from execution status.
     transforms = [entry["kind"] for entry in read_tool_transforms(message) if entry["kind"] in {"truncated", "externalized"}]
     if transforms:
         envelope["content_transforms"] = list(dict.fromkeys(transforms))
+    raw_reference = raw_tool_result_reference(message)
+    if raw_reference is not None:
+        envelope["raw_result_file"] = raw_reference
     content = _ModelToolResultText(json.dumps(envelope, ensure_ascii=False))
     kwargs = dict(message.additional_kwargs or {})
     append_tool_transform(kwargs, "structured_tool_result", by="ToolErrorHandlingMiddleware")

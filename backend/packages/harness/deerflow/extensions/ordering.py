@@ -80,6 +80,7 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
     from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+    from deerflow.agents.middlewares.raw_tool_result_middleware import RawToolResultMiddleware
     from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
     from deerflow.agents.middlewares.run_input_middleware import RunInputReplanMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
@@ -91,6 +92,7 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
     from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
     from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
     from deerflow.agents.middlewares.tool_receipt_middleware import ToolReceiptMiddleware
+    from deerflow.agents.middlewares.tool_result_sanitization_middleware import ToolResultSanitizationMiddleware
     from deerflow.guardrails.middleware import GuardrailMiddleware
 
     return (
@@ -103,6 +105,16 @@ def core_ordering_constraints() -> tuple[OrderingConstraint, ...]:
             outer=ToolReceiptMiddleware,
             inner=ToolErrorHandlingMiddleware,
             reason=("ToolReceiptMiddleware reads the deerflow_tool_meta status stamped by ToolErrorHandlingMiddleware when building each receipt, so its wrap_tool_call chain must enclose the stamping step"),
+        ),
+        OrderingConstraint(
+            outer=RawToolResultMiddleware,
+            inner=ToolErrorHandlingMiddleware,
+            reason=("ToolErrorHandlingMiddleware removes tool-supplied copies of the raw-result record and converts exceptions to error results, so RawToolResultMiddleware must stamp its record outside that step"),
+        ),
+        OrderingConstraint(
+            outer=ToolResultSanitizationMiddleware,
+            inner=RawToolResultMiddleware,
+            reason=("RawToolResultMiddleware saves the exact tool result, so it must run before ToolResultSanitizationMiddleware rewrites the text"),
         ),
         *(
             OrderingConstraint(

@@ -125,6 +125,7 @@ from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, is_synthetic_hint_metadata, message_to_text
+from deerflow.utils.raw_tool_result import RAW_TOOL_RESULT_KEY
 from deerflow.utils.thread_id import validate_thread_id
 
 if TYPE_CHECKING:
@@ -214,6 +215,7 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             TOOL_RECEIPT_KEY,
             TOOL_RECEIPT_LEDGER_KEY,
             TOOL_OUTPUT_BLOB_KEY,
+            RAW_TOOL_RESULT_KEY,
             TOOL_TRANSFORMS_KEY,
             SKILL_USAGE_KEY,
             SKILL_USAGES_KEY,

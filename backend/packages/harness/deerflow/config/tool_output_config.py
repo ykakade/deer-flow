@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Annotated
 
-from pydantic import BaseModel, BeforeValidator, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_validator
 
 from deerflow.constants import TOOL_RESULTS_DIRNAME
 
@@ -17,6 +17,20 @@ def _reject_boolean_limit(value: object) -> object:
 
 
 _OutputLimit = Annotated[int, BeforeValidator(_reject_boolean_limit), Field(ge=0)]
+_Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class RawResultHandoffRule(BaseModel):
+    """Select MCP tools whose exact results are saved as files for scripts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server: _Name = Field(description="MCP server name, as written in extensions_config.json.")
+    tools: list[_Name] | None = Field(
+        default=None,
+        min_length=1,
+        description="Tool names as the server reports them, without the server prefix. Omit to select every tool of the server.",
+    )
 
 
 class ToolOutputConfig(BaseModel):
@@ -120,4 +134,13 @@ class ToolOutputConfig(BaseModel):
     keep_recent_writes: _OutputLimit = Field(
         default=1,
         description="Never elide the content of the newest N successful write_file calls (counted across all paths), even when superseded, so the model can still say what it just wrote without a read. 0 keeps none.",
+    )
+    raw_result_handoff: list[RawResultHandoffRule] = Field(
+        default_factory=list,
+        description=(
+            "Opt in to saving the exact result of selected MCP tools under storage_subdir, whatever its size, and to telling "
+            "the model the path and SHA-256 of that file. Scripts can then read the data without the model copying it. The "
+            "inline result is unchanged. Applies independently of enabled and of every size limit in this section. No file is "
+            "written while pii_redaction is enabled, because an exact copy would bypass it."
+        ),
     )

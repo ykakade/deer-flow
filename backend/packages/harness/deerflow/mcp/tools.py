@@ -45,7 +45,7 @@ from deerflow.mcp.user_scoped_auth import get_http_user_auth, resolve_stdio_user
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
 from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner
-from deerflow.tools.mcp_metadata import tag_mcp_routing, tag_mcp_tool
+from deerflow.tools.mcp_metadata import MCP_TOOL_NAME_METADATA_KEY, tag_mcp_routing, tag_mcp_tool, tag_mcp_tool_name
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 from deerflow.tools.sync import make_sync_tool_wrapper
 from deerflow.tools.types import Runtime
@@ -1049,7 +1049,8 @@ def _make_background_submit_tool(
         description=(f"{tool.description}\n\n{background_contract}" if tool.description else background_contract),
         args_schema=tool.args_schema,
         coroutine=submit_in_background,
-        metadata=tool.metadata,
+        # The wrapper returns a task handle, not the result of the server's tool.
+        metadata={key: value for key, value in (tool.metadata or {}).items() if key != MCP_TOOL_NAME_METADATA_KEY},
     )
 
 
@@ -1371,6 +1372,7 @@ def _wrap_discovered_server_tools(
         tag_mcp_tool(tool, server_name=server_name, transport=transport)
         prefix = f"{server_name}_"
         original_name = tool.name[len(prefix) :] if tool_name_prefix and tool.name.startswith(prefix) else tool.name
+        tag_mcp_tool_name(tool, original_name)
         routing = resolve_effective_mcp_routing(server_cfg, original_name)
         if routing.get("mode") != "off":
             tag_mcp_routing(tool, routing)

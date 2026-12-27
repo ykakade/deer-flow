@@ -39,6 +39,7 @@ from deerflow.subagents.status_contract import (
     format_subagent_result_message,
     make_subagent_additional_kwargs,
 )
+from deerflow.utils.raw_tool_result import RAW_TOOL_RESULT_KEY
 
 if TYPE_CHECKING:
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
@@ -307,6 +308,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
             existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
+            existing.pop(RAW_TOOL_RESULT_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:
                 allowed: bool | None = None
@@ -366,6 +368,7 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             existing.pop(SKILL_CONTEXT_ENTRY_KEY, None)
             existing.pop(SKILL_CONTEXT_DENIED_KEY, None)
             existing.pop(SKILL_USAGE_KEY, None)
+            existing.pop(RAW_TOOL_RESULT_KEY, None)
             message.additional_kwargs = existing
             if tool_call_id is None or str(message.tool_call_id) == tool_call_id:
                 self._stamp_skill_read_metadata(message, request, tool_name=tool_name)
@@ -611,6 +614,14 @@ def _build_runtime_middlewares(
         from deerflow.agents.middlewares.tool_progress_middleware import ToolProgressMiddleware
 
         tail.append(ToolProgressMiddleware.from_config(tool_progress_config))
+
+    # Directly outside ToolErrorHandlingMiddleware: it needs the normalized
+    # status, and it must read the result before the Layer-1 wrappers redact,
+    # neutralize or shorten it.
+    if app_config.tool_output.raw_result_handoff:
+        from deerflow.agents.middlewares.raw_tool_result_middleware import PII_REDACTION_REASON, RawToolResultMiddleware
+
+        tail.append(RawToolResultMiddleware(app_config.tool_output, unavailable_reason=PII_REDACTION_REASON if app_config.pii_redaction.enabled else None))
 
     tail.append(
         ToolErrorHandlingMiddleware(

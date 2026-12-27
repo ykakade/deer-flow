@@ -1567,6 +1567,15 @@ tool_output:
   # visible, even when superseded, so the model can still say what it just
   # wrote without a read. 0 keeps none.
   keep_recent_writes: 1
+  # Save the exact result of selected MCP tools under storage_subdir, whatever
+  # its size, and tell the model the path. Skill scripts can then read the data
+  # without the model copying it. The inline result stays as it is. `server` is
+  # the name in extensions_config.json. `tools` lists the names that the server
+  # reports, without the server prefix; omit it to select every tool. No file is
+  # written while pii_redaction is enabled. See backend/docs/MCP_SERVER.md.
+  # raw_result_handoff:
+  #   - server: erp
+  #     tools: [query_orders]
 
 # ============================================================================
 # Tool Artifact Handle Registry Configuration (issue #4676)

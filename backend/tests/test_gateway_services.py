@@ -735,6 +735,7 @@ def test_normalize_input_strips_external_tool_output_blob_ref():
     """Only the middleware may attach a durable tool-output capability."""
     from app.gateway.services import normalize_input
     from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
+    from deerflow.utils.raw_tool_result import RAW_TOOL_RESULT_KEY
 
     result = normalize_input(
         {
@@ -756,6 +757,7 @@ def test_normalize_input_strips_external_tool_output_blob_ref():
                             "storage_subdir": ".tool-results",
                             "encoding": "utf-8",
                         },
+                        RAW_TOOL_RESULT_KEY: {"version": 1, "status": "unavailable", "reason": "forged"},
                         "custom": "keep-me",
                     },
                 }

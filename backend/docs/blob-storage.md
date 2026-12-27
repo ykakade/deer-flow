@@ -1,11 +1,12 @@
 # Blob storage (content-addressed, cross-instance)
 
-Resolves the multi-instance half of [#4189](https://github.com/bytedance/deer-flow/issues/4189) item 2: two producers persist blob-shaped data outside the checkpoint payload and address it with a **server-local filesystem path**, which only resolves on the instance that wrote it.
+Resolves the multi-instance half of [#4189](https://github.com/bytedance/deer-flow/issues/4189) item 2: these producers persist blob-shaped data outside the checkpoint payload and address it with a **server-local filesystem path**, which only resolves on the instance that wrote it.
 
 | Producer | Write | Reads |
 |---|---|---|
 | Viewed images | `view_image_tool` → `ViewedImageData.blob_ref` plus compatibility `actual_path` | `ViewImageMiddleware._read_image_as_data_url`; thread artifact GET resolves a matching checkpoint-bound ref when the local file is absent; IM channels and `present_file_tool` retain local-path reads |
 | Externalized tool results | `ToolOutputBudgetMiddleware` → server-owned `tool-output` ref beside the virtual path | pre-model restoration into the current thread-data mount, then model `read_file` |
+| Exact MCP results (`tool_output.raw_result_handoff`) | `RawToolResultMiddleware` → `tool-output` ref inside the raw-result record | the same pre-model restoration, then scripts in the sandbox |
 
 On a single gateway both are correct. Behind a load balancer, the instance handling the read is frequently not the instance that wrote the file. The blob store replaces **"where on this machine"** with **"which content"**, so every instance that can reach the backing store resolves the same bytes.
 

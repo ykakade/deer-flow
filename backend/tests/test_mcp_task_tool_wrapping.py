@@ -22,6 +22,7 @@ from deerflow.mcp.tasks.runtime import (
     set_mcp_task_submitter,
 )
 from deerflow.mcp.tools import _configure_task_tools_for_server, get_mcp_tools
+from deerflow.tools.mcp_metadata import get_mcp_source, get_mcp_tool_name, tag_mcp_tool, tag_mcp_tool_name
 
 
 class _SubmitArgs(BaseModel):
@@ -99,6 +100,17 @@ def test_configured_status_and_cancel_tools_are_hidden_from_the_agent() -> None:
     )
 
     assert [tool.name for tool in configured] == ["reports_submit_report", "reports_search"]
+
+
+def test_submit_wrapper_is_not_the_server_tool_for_result_handoff() -> None:
+    """The wrapper returns a task handle, so no exact server result exists to save."""
+    names = ["submit_report", "get_report_status", "cancel_report", "search"]
+    tools = [tag_mcp_tool_name(tag_mcp_tool(_tool(name), server_name="reports", transport="http"), name) for name in names]
+
+    submit, search = _configure_task_tools_for_server(tools, server_name="reports", server_config=_server_config(), tool_name_prefix=False)
+
+    assert get_mcp_source(submit) == get_mcp_source(search)
+    assert (get_mcp_tool_name(submit), get_mcp_tool_name(search)) == (None, "search")
 
 
 def test_submit_wrapper_preserves_server_description_and_appends_background_contract() -> None:

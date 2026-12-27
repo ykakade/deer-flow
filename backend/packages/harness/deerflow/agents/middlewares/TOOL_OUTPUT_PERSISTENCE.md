@@ -61,6 +61,25 @@ Windows has no `dir_fd` support. It refuses links and junctions by path at each
 level before creating or using anything below it, which leaves a check-to-use
 window there.
 
+## Exact results for scripts
+
+`RawToolResultMiddleware` saves the results selected by
+`tool_output.raw_result_handoff` through the same publication, sandbox and blob
+paths. These rules differ from budgeted copies:
+
+- It runs directly outside `ToolErrorHandlingMiddleware`, because the outer
+  wrappers redact, neutralize and shorten the text.
+- The path is stored in message metadata and never in the content. Loop and
+  progress detection compare content, and a per-call path would make identical
+  results look different. `tool_result_for_model` adds the reference to the
+  model request, and the artifact registry keeps it across compaction.
+- The tool has already run when publication starts, so every failure becomes an
+  `unavailable` record. An exception could make the model repeat a side effect.
+- The file mode is `0o400`. The sandbox publisher removes its own earlier file
+  first, because a repeated call finds a read-only file at the same path.
+- With PII redaction enabled nothing is written, which keeps the rule that
+  persisted copies hold redacted text.
+
 ## Structured tool results
 
 `type=json` payloads count toward the configured text budget, including results

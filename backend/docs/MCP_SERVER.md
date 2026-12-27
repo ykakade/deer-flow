@@ -73,6 +73,57 @@ the structured data out of the budgeted preview.
 The tool artifact retains the original JSON. Existing nonblank text/media blocks take
 precedence over the fallback, and errors follow the usual error handling.
 
+## Exact result files for scripts
+
+A Skill script that needs the data of an MCP result should not depend on the
+model to retype it. By default a file exists only when the result exceeds the
+tool output budget. Select a tool in `config.yaml` to save every successful
+result, whatever its size:
+
+```yaml
+tool_output:
+  raw_result_handoff:
+    - server: erp            # name in extensions_config.json
+      tools: [query_orders]  # names the server reports; omit for every tool
+```
+
+The inline result and its budget do not change. The model also receives a
+`raw_result_file` reference with the path, format, size and SHA-256, so a Skill
+can tell it to run `score.py --raw-result-file <path>`. The setting applies to
+the lead agent and to subagents, and does not depend on `tool_output.enabled`.
+
+| Result | File |
+| --- | --- |
+| `structuredContent` is present, including `{}` | `.json`: that value as UTF-8 JSON |
+| One text block and no `structuredContent` | `.txt`: that text as UTF-8 |
+| Several blocks, or media, and no `structuredContent` | None, because there is no single exact form |
+
+- **What exact means.** The file is written before PII redaction, tag
+  neutralization and shortening. JSON values and key order are kept; whitespace
+  is not, because the MCP client has already decoded the message. For stdio
+  servers, text already carries translated `/mnt/user-data/...` paths, while
+  `structuredContent` keeps the paths that the server returned.
+- **The content is untrusted.** The file holds what the server sent, so a script
+  must parse it as data.
+- **Location.** Files are in `tool_output.storage_subdir` (default
+  `/mnt/user-data/outputs/.tool-results/`) and named `raw-<tool>-<hash>`. The
+  hash covers the call ID and the data, so a repeated call never replaces the
+  result of an earlier one.
+- **Read-only is a guard, not a boundary.** The file mode prevents accidental
+  writes. Code in the sandbox can still replace the file. A script that must
+  detect this compares the SHA-256. The mapping of file owners between Gateway
+  and sandbox is the same as for other
+  [externalized results](../../docs/guide/sandbox.md).
+- **No file.** With `pii_redaction` enabled, after a storage failure, or for a
+  result without one exact form, the reference has `status: unavailable` and a
+  reason, and names no path. The tool result itself is unaffected.
+- **Several Gateways.** With `blob_storage` enabled, the file is restored on the
+  Gateway that continues the thread. A result above the blob size limit is
+  reported as unavailable.
+
+Results of [durable background tasks](#durable-background-tasks-with-ordinary-mcp-tools)
+are out of scope: their submit tool returns a task handle.
+
 ## Tool results without content
 
 A successful tool result with no content at all, such as an MCP tool that

@@ -21,6 +21,7 @@ from langchain.tools import BaseTool
 MCP_TOOL_METADATA_KEY = "deerflow_mcp"
 MCP_TOOL_ROUTING_METADATA_KEY = "deerflow_mcp_routing"
 MCP_TOOL_SOURCE_METADATA_KEY = "deerflow_mcp_source"
+MCP_TOOL_NAME_METADATA_KEY = "deerflow_mcp_tool_name"
 
 
 def tag_mcp_tool(
@@ -59,6 +60,21 @@ def get_mcp_source(tool: BaseTool) -> dict[str, str] | None:
         "server_name": server_name,
         "transport": transport if isinstance(transport, str) and transport else "unknown",
     }
+
+
+def tag_mcp_tool_name(tool: BaseTool, original_name: str) -> BaseTool:
+    """Record the name that the server gave ``tool``, without the server prefix."""
+    tool.metadata = {**(tool.metadata or {}), MCP_TOOL_NAME_METADATA_KEY: original_name}
+    return tool
+
+
+def get_mcp_tool_name(tool: BaseTool | None) -> str | None:
+    """Return the server's own name of an MCP tool whose calls return its result.
+
+    Background submit wrappers carry no name, because they return a task handle.
+    """
+    name = (getattr(tool, "metadata", None) or {}).get(MCP_TOOL_NAME_METADATA_KEY)
+    return name if isinstance(name, str) and name else None
 
 
 def tag_mcp_routing(tool: BaseTool, routing: Mapping[str, Any]) -> BaseTool:

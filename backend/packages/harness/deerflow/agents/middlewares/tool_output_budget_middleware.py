@@ -33,7 +33,7 @@ import re
 import shlex
 import stat
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, override
 
@@ -59,7 +59,8 @@ from deerflow.sandbox.lease import run_sync_lifecycle_operation, sandbox_for_too
 from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.recovery import supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
-from deerflow.storage import BlobRef, BlobStoreError, get_blob_store_if_enabled
+from deerflow.storage import BlobRef, BlobStore, BlobStoreError, get_blob_store_if_enabled
+from deerflow.utils.raw_tool_result import RAW_TOOL_RESULT_KEY
 
 if TYPE_CHECKING:
     from deerflow.sandbox.sandbox import Sandbox
@@ -202,14 +203,15 @@ def _sanitize_tool_name(name: str) -> str:
     return safe or "unknown"
 
 
-def _build_externalized_filename(*, tool_name: str, tool_call_id: str, content: str) -> str:
+def _build_externalized_filename(*, tool_name: str, tool_call_id: str, content: str, extension: str | None = None) -> str:
     """Build the on-disk filename for an externalized tool output.
 
     Shared by the host-disk and sandbox externalization paths so both
-    produce the identical naming scheme.
+    produce the identical naming scheme. An explicit *extension* marks an exact
+    result saved for scripts, which never shares a path with a budgeted copy.
     """
     safe_name = _sanitize_tool_name(tool_name)
-    ext = _EXT_MAP.get(tool_name, "txt")
+    ext = extension or _EXT_MAP.get(tool_name, "txt")
     # Hash the raw ID and content so missing IDs, sanitization collisions and
     # oversized IDs cannot overwrite distinct output. Frame the ID length to
     # keep the boundary unambiguous, including when either value contains NUL.
@@ -218,7 +220,8 @@ def _build_externalized_filename(*, tool_name: str, tool_call_id: str, content: 
     digest.update(len(call_id_bytes).to_bytes(8, "big"))
     digest.update(call_id_bytes)
     digest.update(content.encode("utf-8"))
-    return f"{safe_name}-{digest.hexdigest()}.{ext}"
+    prefix = "raw-" if extension else ""
+    return f"{prefix}{safe_name}-{digest.hexdigest()}.{ext}"
 
 
 # A mounted sandbox owns its outputs directory and everything below it, so it
@@ -339,6 +342,17 @@ class _StorageDir:
         os.unlink(self.entry(name), **self.at())
 
 
+def _make_read_only(fd: int) -> None:
+    """Protect an exact result from accidental writes.
+
+    This is not a security boundary: a sandbox that owns the directory can
+    replace the file, which the recorded SHA-256 reveals. Windows is skipped
+    because its read-only flag would block the next atomic replacement.
+    """
+    if os.name == "posix":
+        os.fchmod(fd, 0o400)
+
+
 def _externalize(
     content: str,
     *,
@@ -346,8 +360,12 @@ def _externalize(
     tool_call_id: str,
     outputs_path: str,
     storage_subdir: str,
+    raw_extension: str | None = None,
 ) -> str | None:
-    """Write *content* to disk and return the virtual path, or ``None`` on failure."""
+    """Write *content* to disk and return the virtual path, or ``None`` on failure.
+
+    *raw_extension* marks an exact result for scripts; that file is read-only.
+    """
     if os.path.isabs(storage_subdir) or ".." in storage_subdir:
         return None
     storage_dir = os.path.join(outputs_path, storage_subdir)
@@ -362,7 +380,7 @@ def _externalize(
     # (also required on Windows), keeping the final filename deterministic.
     tmp_name = None
     try:
-        filename = _build_externalized_filename(tool_name=tool_name, tool_call_id=tool_call_id, content=content)
+        filename = _build_externalized_filename(tool_name=tool_name, tool_call_id=tool_call_id, content=content, extension=raw_extension)
         filepath = os.path.join(storage_dir, filename)
         if not os.path.abspath(filepath).startswith(os.path.abspath(storage_dir)):
             return None
@@ -373,6 +391,8 @@ def _externalize(
         with open(storage.entry(candidate_name), "x", encoding="utf-8", newline="", opener=storage.open_private) as f:
             tmp_name = candidate_name
             f.write(content)
+            if raw_extension is not None:
+                _make_read_only(f.fileno())
         os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
     except (OSError, UnicodeEncodeError):
         if tmp_name is not None:
@@ -427,6 +447,7 @@ def _externalize_to_sandbox(
     tool_call_id: str,
     storage_subdir: str,
     sandbox: Sandbox,
+    raw_extension: str | None = None,
 ) -> str | None:
     """Write *content* into the sandbox filesystem and return the virtual path.
 
@@ -441,15 +462,21 @@ def _externalize_to_sandbox(
     try:
         # Hashing encodes provider text too; keep encoding errors within the
         # same failure boundary as sandbox writes so callers can truncate.
-        filename = _build_externalized_filename(tool_name=tool_name, tool_call_id=tool_call_id, content=content)
+        filename = _build_externalized_filename(tool_name=tool_name, tool_call_id=tool_call_id, content=content, extension=raw_extension)
         virtual_dir = f"{_VIRTUAL_OUTPUTS_BASE}/{storage_subdir}"
         virtual_path = f"{virtual_dir}/{filename}"
         # AIO sandbox write_file does NOT create parent directories, so create
         # them explicitly before writing. execute_command returns its stdout
         # verbatim (including an "Error: ..." string on failure) rather than
         # raising, so we cannot rely on exception propagation here.
-        sandbox.execute_command(f"mkdir -p {shlex.quote(virtual_dir)}")
+        prepare = f"mkdir -p {shlex.quote(virtual_dir)}"
+        if raw_extension is not None:
+            # A repeated call finds its own read-only file at this path.
+            prepare += f" && rm -f {shlex.quote(virtual_path)}"
+        sandbox.execute_command(prepare)
         sandbox.write_file(virtual_path, content)
+        if raw_extension is not None:
+            sandbox.execute_command(f"chmod a-w {shlex.quote(virtual_path)}")
         # Validate the file landed completely: execute_command may have silently
         # failed to create the directory, or write_file may have truncated the
         # content (disk full, backend pipe error). Refuse to hand the model an
@@ -648,6 +675,57 @@ def _resolve_output_storage(request: ToolCallRequest, result: ToolMessage | Comm
         return _OutputStorage()
 
 
+def _put_output_blob(blob_store: BlobStore, data: bytes, *, virtual_path: str, storage_subdir: str, thread_id: str | None) -> dict[str, Any]:
+    """Store *data* and return the metadata that restores it on another Gateway."""
+    ref = blob_store.put_bytes(data, kind=_TOOL_OUTPUT_BLOB_KIND, content_type=_TOOL_OUTPUT_CONTENT_TYPE, thread_id=thread_id)
+    return {
+        "version": _TOOL_OUTPUT_BLOB_VERSION,
+        "ref": ref.model_dump(mode="json", exclude_none=True),
+        "virtual_path": virtual_path,
+        "storage_subdir": storage_subdir,
+        "encoding": "utf-8",
+    }
+
+
+def externalize_raw_result(
+    content: str,
+    *,
+    request: ToolCallRequest,
+    tool_name: str,
+    tool_call_id: str,
+    extension: str,
+    storage_subdir: str,
+    sandbox: Sandbox | None,
+) -> tuple[str, dict[str, Any] | None] | None:
+    """Save an exact tool result and return its virtual path and blob metadata.
+
+    Writes into *sandbox* when one is given, otherwise to the thread outputs on
+    the host. Returns ``None`` when the file cannot be guaranteed to every
+    Gateway that may continue the thread.
+    """
+    if sandbox is not None:
+        virtual_path = _externalize_to_sandbox(content, tool_name=tool_name, tool_call_id=tool_call_id, storage_subdir=storage_subdir, sandbox=sandbox, raw_extension=extension)
+        return None if virtual_path is None else (virtual_path, None)
+    outputs_path = _resolve_outputs_path(request)
+    if outputs_path is None:
+        return None
+    blob_store = get_blob_store_if_enabled()
+    data = content.encode("utf-8") if blob_store is not None else b""
+    if len(data) > _MAX_TOOL_OUTPUT_BLOB_BYTES:
+        logger.warning("Raw tool result is too large for durable blob storage: %d bytes > %d", len(data), _MAX_TOOL_OUTPUT_BLOB_BYTES)
+        return None
+    virtual_path = _externalize(content, tool_name=tool_name, tool_call_id=tool_call_id, outputs_path=outputs_path, storage_subdir=storage_subdir, raw_extension=extension)
+    if virtual_path is None:
+        return None
+    if blob_store is None:
+        return virtual_path, None
+    try:
+        return virtual_path, _put_output_blob(blob_store, data, virtual_path=virtual_path, storage_subdir=storage_subdir, thread_id=_resolve_thread_id(request))
+    except BlobStoreError:
+        logger.warning("Failed to persist the raw %s result in shared blob storage", tool_name, exc_info=True)
+        return None
+
+
 def _budget_content(
     content: str,
     *,
@@ -731,10 +809,11 @@ def _budget_content(
                 )
                 if virtual_path is not None and blob_store is not None and blob_bytes is not None:
                     try:
-                        ref = blob_store.put_bytes(
+                        blob_metadata = _put_output_blob(
+                            blob_store,
                             blob_bytes,
-                            kind=_TOOL_OUTPUT_BLOB_KIND,
-                            content_type=_TOOL_OUTPUT_CONTENT_TYPE,
+                            virtual_path=virtual_path,
+                            storage_subdir=config.storage_subdir,
                             thread_id=thread_id,
                         )
                     except BlobStoreError:
@@ -748,14 +827,6 @@ def _budget_content(
                         # deterministic host path. Do not unlink a file that
                         # may belong to another successful blob checkpoint.
                         virtual_path = None
-                    else:
-                        blob_metadata = {
-                            "version": _TOOL_OUTPUT_BLOB_VERSION,
-                            "ref": ref.model_dump(mode="json", exclude_none=True),
-                            "virtual_path": virtual_path,
-                            "storage_subdir": config.storage_subdir,
-                            "encoding": "utf-8",
-                        }
         if virtual_path is not None:
             logger.info(
                 "Externalized %s output (%d chars) to %s",
@@ -1059,12 +1130,26 @@ def _model_outputs_path(request: ModelRequest) -> str | None:
     return outputs_path if isinstance(outputs_path, str) and outputs_path else None
 
 
+def _tool_output_blob_payloads(message: Any) -> Iterator[tuple[Mapping[str, Any], bool]]:
+    """Yield each blob payload of *message* and whether its file is read-only."""
+    kwargs = getattr(message, "additional_kwargs", None)
+    if not isinstance(message, ToolMessage) or not isinstance(kwargs, dict):
+        return
+    budgeted = kwargs.get(TOOL_OUTPUT_BLOB_KEY)
+    if isinstance(budgeted, Mapping):
+        yield budgeted, False
+    raw_result = kwargs.get(RAW_TOOL_RESULT_KEY)
+    raw_blob = raw_result.get("blob") if isinstance(raw_result, Mapping) else None
+    if isinstance(raw_blob, Mapping):
+        yield raw_blob, True
+
+
 def _has_tool_output_blob_refs(messages: list[Any]) -> bool:
     """Cheap pre-scan used to keep normal async model calls on the event loop."""
-    return any(isinstance(message, ToolMessage) and isinstance(getattr(message, "additional_kwargs", None), dict) and TOOL_OUTPUT_BLOB_KEY in message.additional_kwargs for message in messages)
+    return any(True for message in messages for _ in _tool_output_blob_payloads(message))
 
 
-def _write_restored_output(filepath: str, data: bytes, *, storage: _StorageDir | None = None) -> bool:
+def _write_restored_output(filepath: str, data: bytes, *, storage: _StorageDir | None = None, read_only: bool = False) -> bool:
     """Atomically publish restored bytes without exposing a partial file.
 
     Pass the *storage* handle that inspected the local copy, so the write
@@ -1081,6 +1166,8 @@ def _write_restored_output(filepath: str, data: bytes, *, storage: _StorageDir |
         with open(storage.entry(candidate_name), "xb", opener=storage.open_private) as handle:
             tmp_name = candidate_name
             handle.write(data)
+            if read_only:
+                _make_read_only(handle.fileno())
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(storage.entry(tmp_name), storage.entry(filename), **storage.rename_at())
@@ -1120,12 +1207,7 @@ def _restore_tool_output_blobs(messages: list[Any], *, outputs_path: str) -> Non
     """
     store_resolved = False
     blob_store = None
-    for message in messages:
-        if not isinstance(message, ToolMessage):
-            continue
-        payload = (message.additional_kwargs or {}).get(TOOL_OUTPUT_BLOB_KEY)
-        if not isinstance(payload, Mapping):
-            continue
+    for payload, read_only in (item for message in messages for item in _tool_output_blob_payloads(message)):
         if payload.get("version") != _TOOL_OUTPUT_BLOB_VERSION or payload.get("encoding") != "utf-8":
             continue
         ref_data = payload.get("ref")
@@ -1197,7 +1279,7 @@ def _restore_tool_output_blobs(messages: list[Any], *, outputs_path: str) -> Non
                 if storage is not None and local_mismatch:
                     _discard_mismatched_output(storage, filename)
                 continue
-            if not _write_restored_output(filepath, data, storage=storage) and storage is not None and local_mismatch:
+            if not _write_restored_output(filepath, data, storage=storage, read_only=read_only) and storage is not None and local_mismatch:
                 _discard_mismatched_output(storage, filename)
         finally:
             if storage is not None:

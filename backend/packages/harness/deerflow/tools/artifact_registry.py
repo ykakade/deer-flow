@@ -23,6 +23,7 @@ from langchain_core.messages import ToolMessage
 from markdown_it.helpers import parseLinkDestination
 
 from deerflow.agents.thread_state import ArtifactEntry
+from deerflow.utils.raw_tool_result import read_raw_tool_result
 
 _HANDLE_PREFIX = "art_"
 _HANDLE_LENGTH = 8
@@ -510,6 +511,8 @@ def extract_artifacts_from_result(
     4. ``content`` text blocks and plain-string results are scanned
        conservatively for sandbox paths and remote file URLs (gated by
        ``detect_refs_in_text``).
+    5. The exact result that ``tool_output.raw_result_handoff`` saved as a file
+       becomes a ``file`` entry.
 
     Error results produce no entries. Every distinct reference from one
     result gets its own handle via a sequential ordinal; the same ``real_ref``
@@ -584,6 +587,17 @@ def extract_artifacts_from_result(
                     real_ref=uri,
                     mime_type=mime if isinstance(mime, str) and mime else None,
                 )
+
+    # The saved exact result is only named in metadata. Registering it keeps the
+    # path available after compaction removes the message.
+    raw_result = read_raw_tool_result(result)
+    if raw_result is not None and raw_result["status"] == "available":
+        _add_unique(
+            artifact_type="file",
+            display_name=f"{tool_name} raw result",
+            real_ref=raw_result["path"],
+            mime_type="application/json" if raw_result["format"] == "json" else "text/plain",
+        )
 
     content = result.content
     if isinstance(content, str):
