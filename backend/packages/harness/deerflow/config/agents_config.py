@@ -395,7 +395,7 @@ class AgentDefinition(NamedTuple):
 
     config: AgentConfig
     soul: str | None = None
-    shared: bool = False  # the user has it through a group share
+    shared: bool = False  # another user shares it with the user
 
 
 def load_agent_definition(name: str | None, *, user_id: str | None = None) -> AgentDefinition | None:
@@ -420,8 +420,8 @@ def load_agent_config(name: str | None, *, user_id: str | None = None) -> AgentC
     Dispatches to the configured agent store (``agent_storage.backend``): the
     ``file`` backend reads the per-user layout first and falls back to the legacy
     shared layout; the ``db`` backend reads the shared ``agents`` table. An agent
-    that an admin shared with one of the user's groups loads like an own agent,
-    unless the user owns one of that name.
+    that an admin shared with the user or one of their groups loads like an own
+    agent, unless the user owns one of that name.
 
     Args:
         name: The agent name.
@@ -505,7 +505,7 @@ def list_custom_agents(*, user_id: str | None = None) -> list[AgentConfig]:
     Dispatches to the configured agent store. The ``file`` backend returns the
     union of the per-user layout and the legacy shared layout (per-user entries
     shadow legacy entries with the same name); the ``db`` backend returns the
-    user's rows and the agents shared with the user's groups. Sorted by name.
+    user's rows and the agents shared with the user. Sorted by name.
 
     Args:
         user_id: User whose agents to list. Defaults to the effective user

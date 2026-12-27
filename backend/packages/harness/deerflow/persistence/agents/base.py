@@ -80,11 +80,15 @@ class AgentExistsError(Exception):
 
 
 class AgentShareConflictError(Exception):
-    """Raised by :meth:`AgentStore.set_shares` when a group already gets another owner's agent of that name."""
+    """Raised when a group or user already gets another owner's agent of that name."""
 
 
 class AgentSharingUnsupportedError(Exception):
     """Raised by the share methods of a backend that cannot share agents."""
+
+
+class ShareUserNotFoundError(Exception):
+    """Raised when the user is unknown, or when the agent to stop sharing is not shared with them."""
 
 
 class AgentShare(NamedTuple):
@@ -92,6 +96,13 @@ class AgentShare(NamedTuple):
 
     provider: str
     group: str
+
+
+class AgentUserShare(NamedTuple):
+    """One user an agent is shared with directly."""
+
+    user_id: str
+    email: str
 
 
 class AgentStore(abc.ABC):
@@ -195,9 +206,10 @@ class AgentStore(abc.ABC):
         return self.signature(), self.list_all()
 
     def shared_owner(self, name: str, *, user_id: str | None = None) -> str | None:
-        """Return the owner of the agent ``name`` that a group share gives ``user_id``.
+        """Return the owner of the agent ``name`` that a share gives ``user_id``.
 
-        ``None`` when nothing is shared under that name, and when ``user_id``
+        A direct share wins over one through a group, because the admin picked
+        that agent for this user. ``None`` when nothing is shared under that name, and when ``user_id``
         owns an agent of that name: the own agent wins.
         """
         return None
@@ -205,7 +217,7 @@ class AgentStore(abc.ABC):
     def get_shared(self, name: str, *, user_id: str | None = None) -> AgentDefinition | None:
         """Return the agent :meth:`shared_owner` resolves for ``user_id``.
 
-        It comes from the row the membership and share query selected, so a
+        It comes from the row the share query selected, so a
         concurrent unshare and edit can never surface a revision that was not shared.
         """
         return None
@@ -225,5 +237,27 @@ class AgentStore(abc.ABC):
         :class:`AgentShareConflictError` when one of the groups already gets an
         agent of this name from another owner. A share whose owner is no longer
         an enabled admin has no effect and is replaced instead.
+        """
+        raise AgentSharingUnsupportedError
+
+    def get_user_shares(self, name: str, *, user_id: str | None = None) -> Sequence[AgentUserShare]:
+        """Return the users the agent is shared with directly, by email. Raises :class:`FileNotFoundError`."""
+        raise AgentSharingUnsupportedError
+
+    def share_with_user(self, name: str, member_id: str, *, user_id: str | None = None) -> AgentUserShare:
+        """Share the agent with one more user. Sharing it again changes nothing.
+
+        Raises :class:`FileNotFoundError` for an unknown agent,
+        :class:`ShareUserNotFoundError` for an unknown user and
+        :class:`AgentShareConflictError` under the rule of :meth:`set_shares`.
+        """
+        raise AgentSharingUnsupportedError
+
+    def unshare_with_user(self, name: str, member_id: str, *, user_id: str | None = None) -> None:
+        """Stop sharing the agent with one user; every other share stays.
+
+        The user keeps the agent if one of their groups also gets it. Raises
+        :class:`FileNotFoundError` for an unknown agent and
+        :class:`ShareUserNotFoundError` when it is not shared with the user.
         """
         raise AgentSharingUnsupportedError

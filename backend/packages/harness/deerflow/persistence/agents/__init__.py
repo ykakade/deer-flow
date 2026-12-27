@@ -18,9 +18,11 @@ from deerflow.persistence.agents.base import (
     AgentShareConflictError,
     AgentSharingUnsupportedError,
     AgentStore,
+    AgentUserShare,
+    ShareUserNotFoundError,
     parse_agent_config,
 )
-from deerflow.persistence.agents.model import AgentRow, AgentShareRow
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow, AgentUserShareRow
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -34,6 +36,9 @@ __all__ = [
     "AgentShareRow",
     "AgentSharingUnsupportedError",
     "AgentStore",
+    "AgentUserShare",
+    "AgentUserShareRow",
+    "ShareUserNotFoundError",
     "get_agent_store",
     "make_agent_store",
     "parse_agent_config",

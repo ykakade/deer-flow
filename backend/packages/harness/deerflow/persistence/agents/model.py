@@ -58,3 +58,18 @@ class AgentShareRow(Base):
     provider: Mapped[str] = mapped_column(String(32), primary_key=True)
     group_name: Mapped[str] = mapped_column(String(255), primary_key=True)
     agent_name: Mapped[str] = mapped_column(String(128))
+
+
+class AgentUserShareRow(Base):
+    """One account that may use, but not change, the agent, whatever its groups are.
+
+    ``agent_name`` serves the same purpose as in :class:`AgentShareRow`: the
+    database itself allows one directly shared agent per name and user.
+    """
+
+    __tablename__ = "agent_user_shares"
+    __table_args__ = (UniqueConstraint("user_id", "agent_name", name="uq_agent_user_shares_user_agent"),)
+
+    agent_id: Mapped[str] = mapped_column(String(64), ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    agent_name: Mapped[str] = mapped_column(String(128))

@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Hashable, Iterable, Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import Engine, Select, create_engine, delete, event, exists, select, text, tuple_
+from sqlalchemy import Engine, Select, case, create_engine, delete, event, exists, or_, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
@@ -35,9 +35,11 @@ from deerflow.persistence.agents.base import (
     AgentShare,
     AgentShareConflictError,
     AgentStore,
+    AgentUserShare,
+    ShareUserNotFoundError,
     parse_agent_config,
 )
-from deerflow.persistence.agents.model import AgentRow, AgentShareRow
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow, AgentUserShareRow
 from deerflow.persistence.json_compat import dumps_json_safe
 from deerflow.persistence.sqlite_durability import configure_app_connection
 from deerflow.persistence.user.model import UserGroupRow, UserRow
@@ -103,12 +105,13 @@ def _definition(row: AgentRow, *, shared: bool = False) -> AgentDefinition:
 
 
 def _shared_with(user_id: str) -> Select[tuple[AgentRow]]:
-    """Agents another user shares with one of ``user_id``'s groups, oldest first.
+    """Agents another user shares with ``user_id``: direct shares, then group shares, oldest first.
 
     A share counts only while its owner is an enabled admin: only admins may
     share, and a demoted or disabled account must not keep steering the agents
     of other users.
     """
+    direct = exists().where(AgentUserShareRow.agent_id == AgentRow.id, AgentUserShareRow.user_id == user_id).correlate(AgentRow)
     member = exists().where(
         AgentShareRow.agent_id == AgentRow.id,
         AgentShareRow.provider == UserGroupRow.provider,
@@ -116,9 +119,10 @@ def _shared_with(user_id: str) -> Select[tuple[AgentRow]]:
         UserGroupRow.user_id == user_id,
     )
     active_admin = exists().where(UserRow.id == AgentRow.user_id, UserRow.system_role == "admin", UserRow.disabled.is_(False))
-    # Two groups of one user can each get an agent of the same name from a
-    # different owner. The first share target created wins, on every read.
-    return select(AgentRow).where(AgentRow.user_id != user_id, member, active_admin).order_by(AgentRow.name, AgentRow.created_at, AgentRow.id)
+    # A user can get agents of the same name from different owners: directly and
+    # through each group. The direct one wins, then the first agent created, on
+    # every read.
+    return select(AgentRow).where(AgentRow.user_id != user_id, or_(direct, member), active_admin).order_by(AgentRow.name, case((direct, 0), else_=1), AgentRow.created_at, AgentRow.id)
 
 
 def _agents_digest(rows: Iterable[tuple[str, str, dict | None, str | None]]) -> str:
@@ -306,6 +310,18 @@ class SqlAgentStore(AgentStore):
                 shared.append(_definition(row, shared=True))
         return shared
 
+    @staticmethod
+    def _lock_row(session: Session, name: str, user_id: str) -> AgentRow:
+        """Return the agent, locked so that two changes of its shares run one after the other."""
+        # SQLite ignores FOR UPDATE, so it takes the writer instead.
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(text("BEGIN IMMEDIATE"))
+        stmt = select(AgentRow).where(AgentRow.user_id == user_id, AgentRow.name == name.lower()).with_for_update()
+        row = session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            raise FileNotFoundError(f"Agent config not found: {name} (user {user_id})")
+        return row
+
     def get_shares(self, name: str, *, user_id: str | None = None) -> list[AgentShare]:
         effective_user = user_id or get_effective_user_id()
         with self._Session() as session:
@@ -319,14 +335,7 @@ class SqlAgentStore(AgentStore):
         effective_user = user_id or get_effective_user_id()
         wanted = sorted(set(shares))
         with self._Session() as session:
-            # Order two replacements of the same agent's shares. SQLite ignores
-            # FOR UPDATE, so it takes the writer instead.
-            if session.get_bind().dialect.name == "sqlite":
-                session.execute(text("BEGIN IMMEDIATE"))
-            stmt = select(AgentRow).where(AgentRow.user_id == effective_user, AgentRow.name == name.lower()).with_for_update()
-            row = session.execute(stmt).scalar_one_or_none()
-            if row is None:
-                raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
+            row = self._lock_row(session, name, effective_user)
             if wanted:
                 self._release_inactive_shares(session, row, wanted)
             session.execute(delete(AgentShareRow).where(AgentShareRow.agent_id == row.id))
@@ -352,13 +361,62 @@ class SqlAgentStore(AgentStore):
         ).all()
         if not taken:
             return
-        # The lock keeps an owner from regaining admin access between this check and the commit.
-        owners = session.execute(select(UserRow).where(UserRow.id.in_({share.user_id for share in taken})).order_by(UserRow.id).with_for_update(read=True)).scalars()
-        active = {owner.id for owner in owners if owner.system_role == "admin" and not owner.disabled}
+        active = SqlAgentStore._lock_active_admins(session, {share.user_id for share in taken})
         for share in taken:
             if share.user_id in active:
                 raise AgentShareConflictError(f"Group '{share.group_name}' already gets an agent named '{row.name}' from another owner")
         session.execute(delete(AgentShareRow).where(AgentShareRow.agent_id.in_({share.agent_id for share in taken}), same_target))
+
+    @staticmethod
+    def _lock_active_admins(session: Session, user_ids: set[str]) -> set[str]:
+        """Return which of the users are enabled admins, and keep that true until the commit."""
+        users = session.execute(select(UserRow).where(UserRow.id.in_(user_ids)).order_by(UserRow.id).with_for_update(read=True)).scalars()
+        return {user.id for user in users if user.system_role == "admin" and not user.disabled}
+
+    def get_user_shares(self, name: str, *, user_id: str | None = None) -> Sequence[AgentUserShare]:
+        effective_user = user_id or get_effective_user_id()
+        with self._Session() as session:
+            row = self._row(session, name, effective_user)
+            if row is None:
+                raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
+            stmt = select(UserRow.id, UserRow.email).join(AgentUserShareRow, AgentUserShareRow.user_id == UserRow.id).where(AgentUserShareRow.agent_id == row.id)
+            return [AgentUserShare(member_id, email) for member_id, email in session.execute(stmt.order_by(UserRow.email))]
+
+    def share_with_user(self, name: str, member_id: str, *, user_id: str | None = None) -> AgentUserShare:
+        effective_user = user_id or get_effective_user_id()
+        with self._Session() as session:
+            row = self._lock_row(session, name, effective_user)
+            member = session.get(UserRow, member_id)
+            if member is None:
+                raise ShareUserNotFoundError(f"User not found: {member_id}")
+            share = AgentUserShare(member.id, member.email)
+            if session.get(AgentUserShareRow, (row.id, member_id)) is not None:
+                return share
+            conflict = f"The user already gets an agent named '{row.name}' from another owner"
+            same_name = select(AgentUserShareRow, AgentRow.user_id).join(AgentRow, AgentRow.id == AgentUserShareRow.agent_id)
+            taken = session.execute(same_name.where(AgentUserShareRow.user_id == member_id, AgentUserShareRow.agent_name == row.name)).one_or_none()
+            if taken is not None:
+                # As for groups: only a share that no longer counts gives up the name.
+                held, owner_id = taken
+                if self._lock_active_admins(session, {owner_id}):
+                    raise AgentShareConflictError(conflict)
+                session.execute(delete(AgentUserShareRow).where(AgentUserShareRow.agent_id == held.agent_id, AgentUserShareRow.user_id == member_id))
+            session.add(AgentUserShareRow(agent_id=row.id, user_id=member_id, agent_name=row.name))
+            try:
+                session.commit()
+            except IntegrityError as e:
+                # Another owner's share that committed after the check above.
+                raise AgentShareConflictError(conflict) from e
+            return share
+
+    def unshare_with_user(self, name: str, member_id: str, *, user_id: str | None = None) -> None:
+        effective_user = user_id or get_effective_user_id()
+        with self._Session() as session:
+            row = self._lock_row(session, name, effective_user)
+            result = session.execute(delete(AgentUserShareRow).where(AgentUserShareRow.agent_id == row.id, AgentUserShareRow.user_id == member_id))
+            if not result.rowcount:
+                raise ShareUserNotFoundError(f"Agent '{row.name}' is not shared with user {member_id}")
+            session.commit()
 
     def signature(self) -> Hashable:
         # The GitHub registry uses this token to decide whether cached agent

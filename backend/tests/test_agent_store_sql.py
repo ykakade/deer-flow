@@ -20,8 +20,8 @@ from sqlalchemy import create_engine, event, func, make_url, select, text
 
 import deerflow.persistence.agents.model as agent_model
 from deerflow.config.agents_config import AgentConfig, list_agent_definitions, list_custom_agents, load_agent_config, load_agent_definition, load_agent_soul, shared_agent_owner
-from deerflow.persistence.agents.base import AgentExistsError, AgentShare, AgentShareConflictError
-from deerflow.persistence.agents.model import AgentRow, AgentShareRow
+from deerflow.persistence.agents.base import AgentExistsError, AgentShare, AgentShareConflictError, AgentUserShare, ShareUserNotFoundError
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow, AgentUserShareRow
 from deerflow.persistence.agents.sql import SqlAgentStore
 from deerflow.persistence.base import Base
 from deerflow.persistence.postgres_schema import dsn_with_search_path
@@ -387,7 +387,7 @@ def sharing(tmp_path, request, monkeypatch):
             conn.execute(text(f'CREATE SCHEMA "{schema}"'))
         url = make_url(dsn_with_search_path(base, schema)).set(drivername="postgresql+psycopg").render_as_string(hide_password=False)
     engine = create_engine(url)
-    Base.metadata.create_all(engine, tables=[UserRow.__table__, UserGroupRow.__table__, AgentRow.__table__, AgentShareRow.__table__])
+    Base.metadata.create_all(engine, tables=[UserRow.__table__, UserGroupRow.__table__, AgentRow.__table__, AgentShareRow.__table__, AgentUserShareRow.__table__])
     engine.dispose()
     store = SqlAgentStore(url)
     with store._Session.begin() as session:
@@ -477,12 +477,21 @@ def test_one_group_gets_one_agent_per_name(sharing):
     assert [agent.description for agent in list_custom_agents(user_id="member")] == ["shared"]
 
 
+def _share_with_team(sharing, owner):
+    sharing.set_shares("reviewer", [_TEAM], user_id=owner)
+
+
+def _share_with_member(sharing, owner):
+    sharing.share_with_user("reviewer", "member", user_id=owner)
+
+
+@pytest.mark.parametrize("share", [_share_with_team, _share_with_member])
 @pytest.mark.parametrize("held_by_former_admin", [False, True])
-def test_parallel_shares_of_two_owners_give_a_group_one_agent_per_name(sharing, held_by_former_admin):
+def test_parallel_shares_of_two_owners_give_one_agent_per_name(sharing, share, held_by_former_admin):
     sharing.create("reviewer", {"description": "second"}, "", user_id="owner2")
     if held_by_former_admin:
         sharing.create("reviewer", {}, "", user_id="outsider")
-        sharing.set_shares("reviewer", [_TEAM], user_id="outsider")
+        share(sharing, "outsider")
     engine = sharing._Session.kw["bind"]
     first_ready, second_started = threading.Event(), threading.Event()
     first_thread = threading.get_ident()
@@ -496,23 +505,24 @@ def test_parallel_shares_of_two_owners_give_a_group_one_agent_per_name(sharing, 
             second_started.wait(5)
 
     def watch_second(_conn, _cursor, statement, *_):
-        if threading.get_ident() != first_thread and statement.startswith(("BEGIN IMMEDIATE", "DELETE FROM agent_shares")):
+        if threading.get_ident() != first_thread and statement.startswith(("BEGIN IMMEDIATE", "DELETE FROM agent_shares", "INSERT INTO agent_user_shares", "DELETE FROM agent_user_shares")):
             second_started.set()
 
     def share_second():
         assert first_ready.wait(10)
-        sharing.set_shares("reviewer", [_TEAM], user_id="owner2")
+        share(sharing, "owner2")
 
     event.listen(sharing._Session, "before_commit", pause_first)
     event.listen(engine, "before_cursor_execute", watch_second)
     with ThreadPoolExecutor(1) as pool:
         second = pool.submit(share_second)
-        sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+        share(sharing, "owner")
         with pytest.raises(AgentShareConflictError):
             second.result(timeout=20)
 
-    assert sharing.get_shares("reviewer", user_id="owner") == [_TEAM]
-    assert sharing.get_shares("reviewer", user_id="owner2") == []
+    assert shared_agent_owner("reviewer", user_id="member") == "owner"
+    assert not sharing.get_shares("reviewer", user_id="owner2")
+    assert not sharing.get_user_shares("reviewer", user_id="owner2")
 
 
 def _share_a_second_reviewer(sharing):
@@ -591,3 +601,102 @@ def test_shares_are_replaced_and_end_with_the_agent(sharing):
     sharing.delete("reviewer", user_id="owner")
     with sharing._Session() as session:
         assert session.scalar(select(func.count()).select_from(AgentShareRow)) == 0
+
+
+# --- Agents shared with individual users ------------------------------------
+
+
+def test_user_share_reaches_that_user_only(sharing):
+    assert sharing.share_with_user("Reviewer", "outsider", user_id="owner") == AgentUserShare("outsider", "outsider@example.com")
+    sharing.share_with_user("reviewer", "outsider", user_id="owner")  # repeating it changes nothing
+
+    assert load_agent_definition("reviewer", user_id="outsider") == (sharing.get("reviewer", user_id="owner"), "Shared soul", True)
+    assert _names("outsider") == ["reviewer"]
+    assert shared_agent_owner("reviewer", user_id="outsider") == "owner"
+    assert _names("member") == []
+    with pytest.raises(FileNotFoundError):
+        load_agent_config("reviewer", user_id="member")
+    # The owner's edits need no further step, and the agent stays the owner's.
+    sharing.update("reviewer", None, "Soul v2", user_id="owner")
+    assert load_agent_soul("reviewer", user_id="outsider") == "Soul v2"
+    assert not sharing.exists("reviewer", user_id="outsider")
+
+    sharing.create("reviewer", {"description": "mine"}, "", user_id="outsider")
+    assert load_agent_definition("reviewer", user_id="outsider").shared is False
+
+
+def test_ending_one_user_share_keeps_every_other_one(sharing):
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    for user in ("outsider", "member", "owner2"):
+        sharing.share_with_user("reviewer", user, user_id="owner")
+    assert [share.user_id for share in sharing.get_user_shares("reviewer", user_id="owner")] == ["member", "outsider", "owner2"]
+
+    sharing.unshare_with_user("reviewer", "outsider", user_id="owner")
+    with pytest.raises(FileNotFoundError):
+        load_agent_definition("reviewer", user_id="outsider")
+    assert _names("outsider") == []
+    assert _names("owner2") == ["reviewer"]
+    assert sharing.get_shares("reviewer", user_id="owner") == [_TEAM]
+    # A user who also gets the agent through a group keeps it.
+    sharing.unshare_with_user("reviewer", "member", user_id="owner")
+    assert _names("member") == ["reviewer"]
+    # Replacing the groups leaves the direct shares alone.
+    sharing.set_shares("reviewer", [], user_id="owner")
+    assert _names("member") == []
+    assert _names("owner2") == ["reviewer"]
+
+
+def test_a_direct_share_wins_over_an_older_agent_of_a_group(sharing):
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    sharing.create("reviewer", {"description": "second"}, "Second soul", user_id="owner2")
+    sharing.share_with_user("reviewer", "member", user_id="owner2")
+
+    assert shared_agent_owner("reviewer", user_id="member") == "owner2"
+    assert load_agent_soul("reviewer", user_id="member") == "Second soul"
+    assert [agent.description for agent in list_custom_agents(user_id="member")] == ["second"]
+    sharing.unshare_with_user("reviewer", "member", user_id="owner2")
+    assert shared_agent_owner("reviewer", user_id="member") == "owner"
+
+
+@pytest.mark.parametrize("change", [{"system_role": "user"}, {"disabled": True}])
+def test_user_share_needs_an_enabled_admin_owner(sharing, change):
+    sharing.create("reviewer", {"description": "second"}, "", user_id="owner2")
+    sharing.share_with_user("reviewer", "member", user_id="owner")
+    sharing.share_with_user("reviewer", "outsider", user_id="owner")
+    with pytest.raises(AgentShareConflictError):
+        sharing.share_with_user("reviewer", "member", user_id="owner2")
+
+    with sharing._Session.begin() as session:
+        for column, value in change.items():
+            setattr(session.get(UserRow, "owner"), column, value)
+    assert _names("member") == []
+
+    # Taking the name over for one user does not touch the other one's share.
+    sharing.share_with_user("reviewer", "member", user_id="owner2")
+    with sharing._Session.begin() as session:
+        owner = session.get(UserRow, "owner")
+        owner.system_role, owner.disabled = "admin", False
+    assert shared_agent_owner("reviewer", user_id="member") == "owner2"
+    assert shared_agent_owner("reviewer", user_id="outsider") == "owner"
+
+
+def test_user_shares_need_a_known_user_and_an_own_agent(sharing):
+    with pytest.raises(ShareUserNotFoundError):
+        sharing.share_with_user("reviewer", "nobody", user_id="owner")
+    with pytest.raises(ShareUserNotFoundError):
+        sharing.unshare_with_user("reviewer", "member", user_id="owner")
+    sharing.share_with_user("reviewer", "member", user_id="owner")
+    for call in (sharing.share_with_user, sharing.unshare_with_user):
+        with pytest.raises(FileNotFoundError):
+            call("reviewer", "outsider", user_id="member")
+    with pytest.raises(FileNotFoundError):
+        sharing.get_user_shares("reviewer", user_id="member")
+
+    # The share ends with the account, and with the agent.
+    sharing.share_with_user("reviewer", "outsider", user_id="owner")
+    with sharing._Session.begin() as session:
+        session.delete(session.get(UserRow, "outsider"))
+    assert [share.user_id for share in sharing.get_user_shares("reviewer", user_id="owner")] == ["member"]
+    sharing.delete("reviewer", user_id="owner")
+    with sharing._Session() as session:
+        assert session.scalar(select(func.count()).select_from(AgentUserShareRow)) == 0

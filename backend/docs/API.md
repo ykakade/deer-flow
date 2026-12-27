@@ -890,6 +890,31 @@ list, and an empty list ends sharing.
   can carry (blank, or with a NUL character) returns `422`. An agent the
   caller does not own returns `404`, and the file backend returns `409`.
 
+### Sharing Custom Agents with individual users
+
+An administrator can also share one of their own agents with single accounts,
+with or without SSO. The rules above for administrators, storage and what members
+can do apply here too, but no `groups_claim` is needed.
+
+| Request | Effect |
+| --- | --- |
+| `GET /api/agents/{name}/shares/users` | Lists the direct shares: `{"users": [{"user_id": "…", "email": "…"}]}` |
+| `PUT /api/agents/{name}/shares/users/{user_id}` | Shares the agent with one user. Repeating it changes nothing |
+| `DELETE /api/agents/{name}/shares/users/{user_id}` | Ends that user's direct share |
+
+`GET /api/v1/admin/users` lists the user IDs.
+
+- Each request changes one user only. Other users, and the group list of
+  `/shares`, stay as they are.
+- After `DELETE`, the user's next run of the agent fails, also in an existing
+  thread. A run that already started continues. The user keeps the agent if one
+  of their groups also gets it.
+- If a user gets agents of the same name directly and through a group, the direct
+  one is used. A user can get only one agent per name directly; a second owner
+  receives `409`, unless the first owner is no longer an enabled administrator.
+- An unknown user returns `404`, and so does a `DELETE` for a user without a
+  direct share. Sharing an agent with its owner returns `422`.
+
 Sharing a definition grants no credentials: [MCP agent grants](MCP_SERVER.md#runtime-grants)
 still list each user as an owner.
 

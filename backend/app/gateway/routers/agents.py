@@ -5,6 +5,7 @@ import logging
 import re
 from pathlib import Path
 from typing import Literal, NoReturn
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -34,6 +35,7 @@ from deerflow.persistence.agents import (
     AgentShare,
     AgentShareConflictError,
     AgentSharingUnsupportedError,
+    ShareUserNotFoundError,
     get_agent_store,
 )
 from deerflow.persistence.agents.file import FileAgentStore
@@ -70,7 +72,7 @@ class AgentResponse(BaseModel):
     thinking_enabled: bool | None = Field(default=None, description="Per-agent thinking-mode default (None = runtime default)")
     reasoning_effort: ReasoningEffort | None = Field(default=None, description="Per-agent reasoning-effort default (None = runtime default)")
     soul: str | None = Field(default=None, description="SOUL.md content")
-    shared: bool = Field(default=False, description="Whether an administrator shares this agent with one of the caller's groups; the caller cannot change it")
+    shared: bool = Field(default=False, description="Whether an administrator shares this agent with the caller, directly or through a group; the caller cannot change it")
 
 
 class AgentShareEntry(BaseModel):
@@ -95,6 +97,19 @@ class AgentShares(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     shares: list[AgentShareEntry]
+
+
+class AgentUserShareEntry(BaseModel):
+    """One user an agent is shared with directly."""
+
+    user_id: str
+    email: str
+
+
+class AgentUserShares(BaseModel):
+    """The users who may use an agent without belonging to a group it is shared with."""
+
+    users: list[AgentUserShareEntry]
 
 
 class AgentsListResponse(BaseModel):
@@ -325,7 +340,7 @@ def _configured_tool_group_names(config: AppConfig) -> list[str]:
 
 
 async def _reject_shared_agent(name: str, user_id: str) -> None:
-    """Refuse a change to an agent the caller only has through a group."""
+    """Refuse a change to an agent that is only shared with the caller."""
     if await asyncio.to_thread(shared_agent_owner, name, user_id=user_id) is not None:
         raise HTTPException(status_code=403, detail=f"Agent '{name}' is shared with you by an administrator and can only be changed by its owner")
 
@@ -791,6 +806,95 @@ async def set_agent_shares(name: str, body: AgentShares, request: Request, confi
         raise HTTPException(status_code=409, detail=_SHARES_NEED_DB)
     logger.info("Admin %s shares agent '%s' with %d group(s)", user_id, name, len(wanted))
     return AgentShares(shares=[AgentShareEntry(provider=share.provider, group=share.group) for share in wanted])
+
+
+@router.get(
+    "/agents/{name}/shares/users",
+    response_model=AgentUserShares,
+    summary="List Agent User Shares",
+    description="List the users one of the caller's own agents is shared with directly. Administrators only.",
+)
+@require_permission("agents", "read")
+async def get_agent_user_shares(name: str, request: Request) -> AgentUserShares:
+    """Return the users the caller's agent is shared with, without those who only get it through a group."""
+    await require_admin_user(request, detail=_SHARES_ADMIN_REQUIRED)
+    _require_agents_api_enabled()
+    _validate_agent_name(name)
+    name = _normalize_agent_name(name)
+    user_id = get_effective_user_id()
+
+    try:
+        shares = await asyncio.to_thread(lambda: get_agent_store().get_user_shares(name, user_id=user_id))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    except AgentSharingUnsupportedError:
+        raise HTTPException(status_code=409, detail=_SHARES_NEED_DB)
+    return AgentUserShares(users=[AgentUserShareEntry(user_id=share.user_id, email=share.email) for share in shares])
+
+
+@router.put(
+    "/agents/{name}/shares/users/{member_id}",
+    response_model=AgentUserShareEntry,
+    summary="Share Agent With User",
+    description="Let one user use, but not change, one of the caller's own agents. Other shares stay as they are. Administrators only.",
+)
+@require_permission("agents", "write")
+async def share_agent_with_user(name: str, member_id: UUID, request: Request) -> AgentUserShareEntry:
+    """Share the caller's agent with one user; repeating the request changes nothing."""
+    await require_admin_user(request, detail=_SHARES_ADMIN_REQUIRED)
+    _require_agents_api_enabled()
+    _validate_agent_name(name)
+    name = _normalize_agent_name(name)
+    user_id = get_effective_user_id()
+    if str(member_id) == user_id:
+        raise HTTPException(status_code=422, detail="An agent cannot be shared with its owner")
+
+    try:
+        share = await run_drained_write(
+            "Share agent",
+            lambda: get_agent_store().share_with_user(name, str(member_id), user_id=user_id),
+            (FileNotFoundError, ShareUserNotFoundError, AgentShareConflictError, AgentSharingUnsupportedError),
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    except ShareUserNotFoundError:
+        raise HTTPException(status_code=404, detail=f"User '{member_id}' not found")
+    except AgentShareConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except AgentSharingUnsupportedError:
+        raise HTTPException(status_code=409, detail=_SHARES_NEED_DB)
+    logger.info("Admin %s shares agent '%s' with user %s", user_id, name, member_id)
+    return AgentUserShareEntry(user_id=share.user_id, email=share.email)
+
+
+@router.delete(
+    "/agents/{name}/shares/users/{member_id}",
+    status_code=204,
+    summary="Stop Sharing Agent With User",
+    description="End one user's direct share of one of the caller's own agents. Other shares stay as they are. Administrators only.",
+)
+@require_permission("agents", "write")
+async def unshare_agent_with_user(name: str, member_id: UUID, request: Request) -> None:
+    """Stop sharing the caller's agent with one user."""
+    await require_admin_user(request, detail=_SHARES_ADMIN_REQUIRED)
+    _require_agents_api_enabled()
+    _validate_agent_name(name)
+    name = _normalize_agent_name(name)
+    user_id = get_effective_user_id()
+
+    try:
+        await run_drained_write(
+            "Unshare agent",
+            lambda: get_agent_store().unshare_with_user(name, str(member_id), user_id=user_id),
+            (FileNotFoundError, ShareUserNotFoundError, AgentSharingUnsupportedError),
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    except ShareUserNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Agent '{name}' is not shared with user '{member_id}'")
+    except AgentSharingUnsupportedError:
+        raise HTTPException(status_code=409, detail=_SHARES_NEED_DB)
+    logger.info("Admin %s stopped sharing agent '%s' with user %s", user_id, name, member_id)
 
 
 class UserProfileResponse(BaseModel):

@@ -14,7 +14,7 @@ its storage implementation lives in ``deerflow.runtime.events.store.db`` and
 there is no matching entity directory.
 """
 
-from deerflow.persistence.agents.model import AgentRow, AgentShareRow
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow, AgentUserShareRow
 from deerflow.persistence.channel_connections.model import (
     ChannelConnectionRow,
     ChannelConversationRow,
@@ -57,6 +57,7 @@ __all__ = [
     "ExtensionExecutionLeaseRow",
     "AgentRow",
     "AgentShareRow",
+    "AgentUserShareRow",
     "ChannelConnectionRow",
     "ChannelConversationRow",
     "ChannelCredentialRow",

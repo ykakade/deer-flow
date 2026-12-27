@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -818,11 +819,11 @@ class TestAgentsAPI:
         import app.gateway.routers.agents as agents_router
         from deerflow.persistence.agents import AgentShare
         from deerflow.persistence.agents.sql import SqlAgentStore
-        from deerflow.persistence.models import AgentRow, AgentShareRow, UserGroupRow, UserRow
+        from deerflow.persistence.models import AgentRow, AgentShareRow, AgentUserShareRow, UserGroupRow, UserRow
 
         url = f"sqlite:///{tmp_path}/shared.db"
         engine = create_engine(url)
-        for table in (UserRow, UserGroupRow, AgentRow, AgentShareRow):
+        for table in (UserRow, UserGroupRow, AgentRow, AgentShareRow, AgentUserShareRow):
             table.__table__.create(engine)
         engine.dispose()
         store = SqlAgentStore(url)
@@ -949,6 +950,52 @@ class TestAgentsAPI:
 
             with patch.object(agents_router, "get_agent_store", return_value=FileAgentStore()):
                 assert agent_client.put("/api/agents/own/shares", json=body).status_code == 409
+
+    def test_only_admins_share_their_own_agents_with_users(self, agent_client, shared_agent):
+        import app.gateway.routers.agents as agents_router
+        from deerflow.persistence.models import UserRow
+
+        alice, bob, unknown = (str(uuid.uuid4()) for _ in range(3))
+        with shared_agent._Session.begin() as session:
+            session.add_all([UserRow(id=alice, email="alice@example.com"), UserRow(id=bob, email="bob@example.com")])
+            session.get(UserRow, "test-user-autouse").system_role = "admin"
+        agent_client.post("/api/agents", json={"name": "own", "soul": "v1"})
+        path = "/api/agents/own/shares/users"
+        entries = [{"user_id": alice, "email": "alice@example.com"}, {"user_id": bob, "email": "bob@example.com"}]
+
+        with patch("app.gateway.deps.is_admin_user", AsyncMock(return_value=False)):
+            refused = agent_client.get(path), agent_client.put(f"{path}/{alice}"), agent_client.delete(f"{path}/{alice}")
+        assert [response.status_code for response in refused] == [403, 403, 403]
+        assert shared_agent.get_shared("own", user_id=alice) is None
+
+        with patch("app.gateway.deps.is_admin_user", AsyncMock(return_value=True)):
+            assert [agent_client.put(f"/api/agents/Own/shares/users/{user}").json() for user in (bob, alice, alice)] == [entries[1], entries[0], entries[0]]
+            assert agent_client.get(path).json() == {"users": entries}
+            assert shared_agent.get_shared("own", user_id=alice).soul == "v1"
+
+            # One user's share ends without a change for the other.
+            assert agent_client.delete(f"{path}/{alice}").status_code == 204
+            assert agent_client.delete(f"{path}/{alice}").status_code == 404
+            assert agent_client.get(path).json() == {"users": entries[1:]}
+            assert shared_agent.get_shared("own", user_id=alice) is None
+            assert shared_agent.get_shared("own", user_id=bob).soul == "v1"
+
+            assert agent_client.put(f"{path}/{unknown}").status_code == 404
+            assert agent_client.put(f"{path}/not-a-user-id").status_code == 422
+            # An admin still shares only what they own, and only with somebody else.
+            others = "/api/agents/reviewer/shares/users"
+            refused = agent_client.get(others), agent_client.put(f"{others}/{alice}"), agent_client.delete(f"{others}/{alice}")
+            assert [response.status_code for response in refused] == [404, 404, 404]
+            with patch.object(agents_router, "get_effective_user_id", return_value=alice):
+                assert agent_client.put(f"{path}/{alice}").status_code == 422
+
+            shared_agent.share_with_user("reviewer", bob, user_id="owner")
+            agent_client.post("/api/agents", json={"name": "reviewer", "soul": ""})
+            assert agent_client.put(f"{others}/{bob}").status_code == 409
+
+            with patch.object(agents_router, "get_agent_store", return_value=FileAgentStore()):
+                refused = agent_client.get(path), agent_client.put(f"{path}/{bob}"), agent_client.delete(f"{path}/{bob}")
+            assert [response.status_code for response in refused] == [409, 409, 409]
 
     @pytest.mark.parametrize("display_name", ["x" * 150, 123, "\u200b" * 3])
     def test_invalid_stored_display_name_falls_back_in_api(self, agent_client, display_name):
