@@ -3,6 +3,7 @@ import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
 import type {
+  FeishuQRSetupSession,
   WechatQRLoginSession,
   ChannelConnectResponse,
   ChannelConnectStatus,
@@ -181,4 +182,35 @@ export async function cancelWechatQRLogin(id: string): Promise<void> {
   );
   if (!response.ok && response.status !== 404)
     await throwGatewayApiError(response, "Unable to cancel WeChat QR login");
+}
+
+export async function startFeishuQRSetup(): Promise<FeishuQRSetupSession> {
+  const response = await fetch(channelsUrl("/feishu/qr-setup"), {
+    method: "POST",
+  });
+  if (!response.ok)
+    await throwGatewayApiError(response, "Unable to start Feishu QR setup");
+  return response.json() as Promise<FeishuQRSetupSession>;
+}
+
+export async function pollFeishuQRSetup(
+  id: string,
+  signal?: AbortSignal,
+): Promise<FeishuQRSetupSession> {
+  const response = await fetch(
+    channelsUrl(`/feishu/qr-setup/${encodeURIComponent(id)}/poll`),
+    { method: "POST", signal },
+  );
+  if (!response.ok)
+    await throwGatewayApiError(response, "Unable to check Feishu QR setup");
+  return response.json() as Promise<FeishuQRSetupSession>;
+}
+
+export async function cancelFeishuQRSetup(id: string): Promise<void> {
+  const response = await fetch(
+    channelsUrl(`/feishu/qr-setup/${encodeURIComponent(id)}`),
+    { method: "DELETE" },
+  );
+  if (!response.ok && response.status !== 404)
+    await throwGatewayApiError(response, "Unable to cancel Feishu QR setup");
 }

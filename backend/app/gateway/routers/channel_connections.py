@@ -7,6 +7,7 @@ import logging
 import os
 import secrets
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 from app.channels.allowed_users import parse_dingtalk_allowed_users
 from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelDefinition, get_channel_definition
 from app.channels.connection_identity import is_dingtalk_private_binding
+from app.channels.feishu_qr_setup import FeishuAppRegistration, FeishuBinding, FeishuQRSetup, FeishuSetupOutcome
 from app.channels.runtime_config_store import (
     RuntimeConfigStore,
     apply_runtime_connection_config,
@@ -27,7 +29,7 @@ from app.gateway.deps import require_admin_user
 from app.gateway.persistent_writes import run_drained_write
 from deerflow.config.channel_connections_config import BindingCodeChannelConnectionConfig, ChannelConnectionsConfig
 from deerflow.config.deployment_config import multi_instance_declaration
-from deerflow.persistence.channel_connections import ChannelConnectionRepository
+from deerflow.persistence.channel_connections import ChannelConnectionRepository, ChannelIdentityConflict
 from deerflow.persistence.engine import get_session_factory
 from deerflow.utils.file_io import await_drained
 
@@ -37,6 +39,9 @@ _QUIET_LOGGER = logging.Logger(f"{__name__}.quiet", level=logging.CRITICAL + 1)
 
 _STATE_TTL_SECONDS = 600
 _MAX_PENDING_CONNECT_CODES_PER_PROVIDER = 5
+_FEISHU_PRIVATE_CHAT_TIMEOUT_SECONDS = 15
+# Runtime config marker: "domain" came from a QR scan, not from the operator.
+_FEISHU_SCANNED_DOMAIN = "_domain_from_scan"
 _MASKED_CREDENTIAL_VALUE = "********"
 _ADMIN_REQUIRED_DETAIL = "Admin privileges required to manage channel runtime credentials."
 
@@ -57,7 +62,7 @@ class ChannelProviderResponse(BaseModel):
     personal_binding_enabled: bool
     unavailable_reason: str | None = None
     auth_mode: str
-    setup_mode: Literal["credentials", "wechat_qr"] = "credentials"
+    setup_mode: Literal["credentials", "wechat_qr", "feishu_qr"] = "credentials"
     connection_status: str
     credential_fields: list[ChannelCredentialFieldResponse] = Field(default_factory=list)
     credential_values: dict[str, str] = Field(default_factory=dict)
@@ -120,6 +125,17 @@ class WechatQRLoginResponse(BaseModel):
 
 class WechatQRLoginPollRequest(BaseModel):
     verify_code: str | None = Field(default=None, pattern=r"^[0-9]{1,16}$")
+
+
+class FeishuQRSetupResponse(BaseModel):
+    id: str
+    status: Literal["pending", "confirmed", "expired", "failed"]
+    qrcode_content: str
+    expires_in: int
+    poll_interval: int
+    provider: ChannelProviderResponse | None = None
+    binding: FeishuBinding | None = None
+    error: Literal["network", "invalid_response", "denied"] | None = None
 
 
 class ChannelRuntimeConfigRequest(BaseModel):
@@ -549,10 +565,8 @@ async def disconnect_channel_connection(connection_id: str, request: Request) ->
 @router.delete("/{provider}/runtime-config", response_model=ChannelProviderResponse)
 async def disconnect_channel_provider_runtime(provider: str, request: Request) -> ChannelProviderResponse:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
-    if provider == "wechat":
-        async with _get_wechat_qr_login(request).mutation():
-            return await _disconnect_channel_provider_runtime(provider, request)
-    return await _disconnect_channel_provider_runtime(provider, request)
+    async with _runtime_config_mutation(provider, request):
+        return await _disconnect_channel_provider_runtime(provider, request)
 
 
 async def _disconnect_channel_provider_runtime(provider: str, request: Request) -> ChannelProviderResponse:
@@ -653,10 +667,8 @@ async def configure_channel_provider_runtime(
     request: Request,
 ) -> ChannelProviderResponse:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
-    if provider == "wechat":
-        async with _get_wechat_qr_login(request).mutation():
-            return await _configure_channel_provider_runtime(provider, body, request)
-    return await _configure_channel_provider_runtime(provider, body, request)
+    async with _runtime_config_mutation(provider, request):
+        return await _configure_channel_provider_runtime(provider, body, request)
 
 
 async def _configure_channel_provider_runtime(provider: str, body: ChannelRuntimeConfigRequest, request: Request) -> ChannelProviderResponse:
@@ -673,6 +685,14 @@ async def _configure_channel_provider_runtime(provider: str, body: ChannelRuntim
     runtime_config = dict(existing) if isinstance(existing, dict) else {}
     values = _required_runtime_values(provider, body.values, runtime_config)
     runtime_config["enabled"] = True
+    if provider == "feishu" and values["app_id"] != runtime_config.get("app_id") and runtime_config.pop(_FEISHU_SCANNED_DOMAIN, False):
+        # The scan chose this domain for its own app. A pasted app goes back to
+        # the operator's domain, or to the channel's default.
+        runtime_config.pop("domain", None)
+        operator_channels = ((await asyncio.to_thread(_get_app_config)).model_extra or {}).get("channels")
+        operator_config = operator_channels.get(provider) if isinstance(operator_channels, dict) else None
+        if isinstance(operator_config, dict) and operator_config.get("domain"):
+            runtime_config["domain"] = operator_config["domain"]
 
     # Persist the allowlisted form values, including the Telegram deep-link username.
     runtime_config.update(values)
@@ -704,14 +724,18 @@ async def _commit_runtime_channel_config(
     return await await_drained(_commit())
 
 
-async def _apply_runtime_channel_config(request: Request, config: ChannelConnectionsConfig, provider: str, runtime_config: dict[str, Any]) -> ChannelProviderResponse:
-    # Refuse before starting anything: a transport started on credentials the
-    # store then cannot persist would run on settings nobody can see.
+async def _require_credential_storage(request: Request) -> None:
     if not (await _get_runtime_config_store(request)).can_store_credentials:
         raise HTTPException(
             status_code=503,
             detail="Channel credentials cannot be stored: the credentials encryption key (DEER_FLOW_CREDENTIALS_KEY) is unavailable. Check the Gateway logs, or configure the channel in config.yaml.",
         )
+
+
+async def _apply_runtime_channel_config(request: Request, config: ChannelConnectionsConfig, provider: str, runtime_config: dict[str, Any]) -> ChannelProviderResponse:
+    # Refuse before starting anything: a transport started on credentials the
+    # store then cannot persist would run on settings nobody can see.
+    await _require_credential_storage(request)
     started = await _restart_runtime_channel_if_available(provider, runtime_config)
     if started is False:
         display_name = _binding_definition(provider).display_name
@@ -730,11 +754,36 @@ def _get_wechat_qr_login(request: Request) -> WechatQRLogin:
     return manager
 
 
+def _get_feishu_qr_setup(request: Request) -> FeishuQRSetup:
+    manager = getattr(request.app.state, "feishu_qr_setup", None)
+    if manager is None:
+        manager = FeishuQRSetup()
+        request.app.state.feishu_qr_setup = manager
+    return manager
+
+
+def _runtime_config_mutation(provider: str, request: Request) -> AbstractAsyncContextManager[None]:
+    """End a provider's pending QR session, so a late scan cannot undo this change."""
+    if provider == "wechat":
+        return _get_wechat_qr_login(request).mutation()
+    if provider == "feishu":
+        return _get_feishu_qr_setup(request).mutation()
+    return nullcontext()
+
+
 async def _require_wechat_qr_login(request: Request) -> ChannelConnectionsConfig:
+    return await _require_qr_setup(request, "wechat", feature="WeChat QR login", manual_step="enter a bot token manually")
+
+
+async def _require_feishu_qr_setup(request: Request) -> ChannelConnectionsConfig:
+    return await _require_qr_setup(request, "feishu", feature="Feishu QR setup", manual_step="enter the app credentials manually")
+
+
+async def _require_qr_setup(request: Request, provider: str, *, feature: str, manual_step: str) -> ChannelConnectionsConfig:
     await require_admin_user(request, detail=_ADMIN_REQUIRED_DETAIL)
     config = await _get_channel_connections_config(request)
-    if not config.enabled or not config.wechat.enabled:
-        raise HTTPException(status_code=400, detail="WeChat channel connections are disabled")
+    if not config.enabled or not _provider_config(config, provider).enabled:
+        raise HTTPException(status_code=400, detail=f"{_binding_definition(provider).display_name} channel connections are disabled")
     # QR sessions and mutation locks live in one process. Reject every QR route
     # before session access when requests could land on different workers.
     # WEB_CONCURRENCY is Uvicorn's fallback when no worker count is supplied.
@@ -748,8 +797,8 @@ async def _require_wechat_qr_login(request: Request) -> ChannelConnectionsConfig
         raise HTTPException(
             status_code=503,
             detail=(
-                "WeChat QR login requires a single Gateway worker. Set GATEWAY_WORKERS=1 (or WEB_CONCURRENCY=1 when using Uvicorn directly), "
-                "run one Gateway instance without deployment.multi_instance / DEER_FLOW_MULTI_INSTANCE, or enter a bot token manually."
+                f"{feature} requires a single Gateway worker. Set GATEWAY_WORKERS=1 (or WEB_CONCURRENCY=1 when using Uvicorn directly), "
+                f"run one Gateway instance without deployment.multi_instance / DEER_FLOW_MULTI_INSTANCE, or {manual_step}."
             ),
         )
     return config
@@ -790,6 +839,107 @@ async def cancel_wechat_qr_login(session_id: str, request: Request) -> Response:
     await _require_wechat_qr_login(request)
     try:
         await _get_wechat_qr_login(request).cancel(str(_get_user_id(request)), session_id)
+    except QRLoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+async def _bind_scanned_feishu_account(request: Request, config: ChannelConnectionsConfig, open_id: str | None) -> FeishuBinding:
+    """Link the account that scanned the code to the admin who showed it.
+
+    The credentials are already saved, so every failure here leaves the admin
+    with the ``/connect`` code instead of failing the setup.
+    """
+    from app.channels.service import get_channel_service
+    from app.gateway.auth_disabled import is_auth_disabled
+
+    if is_auth_disabled():
+        return "not_required"
+    owner_user_id = _get_user_id(request)
+    service = get_channel_service()
+    channel = service.get_channel("feishu") if service is not None else None
+    if not open_id or channel is None:
+        return "manual"
+    try:
+        repo = _get_repository(request, config)
+        # Check before greeting: another user's account must not hear from this setup.
+        if await repo.account_has_other_owner(owner_user_id=owner_user_id, provider="feishu", external_account_id=open_id):
+            return "conflict"
+        async with asyncio.timeout(_FEISHU_PRIVATE_CHAT_TIMEOUT_SECONDS):
+            chat_id = await channel.open_private_chat(open_id, owner_user_id=owner_user_id)
+        if not chat_id:
+            return "manual"
+        # The same identity and metadata that a private /connect records.
+        await repo.upsert_connection(
+            owner_user_id=owner_user_id,
+            provider="feishu",
+            external_account_id=open_id,
+            workspace_id=chat_id,
+            metadata={"chat_id": chat_id, "chat_type": "p2p"},
+            allow_transfer=False,
+        )
+    except ChannelIdentityConflict:
+        return "conflict"
+    except Exception as exc:
+        logger.warning("Feishu account was not linked after the scan: %s", type(exc).__name__)
+        return "manual"
+    return "connected"
+
+
+async def _apply_feishu_registration(request: Request, config: ChannelConnectionsConfig, registration: FeishuAppRegistration) -> FeishuSetupOutcome:
+    existing = (await _get_channels_config(request)).get("feishu")
+    runtime_config = dict(existing) if isinstance(existing, dict) else {}
+    previous_app_id = str(runtime_config.get("app_id") or "").strip()
+    runtime_config.update(enabled=True, app_id=registration.app_id, app_secret=registration.app_secret, domain=registration.domain)
+    runtime_config[_FEISHU_SCANNED_DOMAIN] = True
+    provider = await _apply_runtime_channel_config(request, config, "feishu", runtime_config)
+    if previous_app_id and previous_app_id != registration.app_id:
+        # Feishu issues open IDs per app. Bindings made through the previous bot
+        # can never match again, so do not keep showing them as connected.
+        try:
+            repo = _get_repository(request, config)
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+        else:
+            await repo.disconnect_provider_connections(provider="feishu")
+    binding = await _bind_scanned_feishu_account(request, config, registration.open_id)
+    if binding == "connected" and provider.unavailable_reason is None:
+        provider.connection_status = "connected"
+    return FeishuSetupOutcome(provider.model_dump(), binding)
+
+
+@router.post("/feishu/qr-setup", response_model=FeishuQRSetupResponse)
+async def start_feishu_qr_setup(request: Request, response: Response) -> dict[str, Any]:
+    await _require_feishu_qr_setup(request)
+    # A scan creates a real app; do not offer one whose secret could not be saved.
+    await _require_credential_storage(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await _get_feishu_qr_setup(request).start(_get_user_id(request))
+    except QRLoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.post("/feishu/qr-setup/{session_id}/poll", response_model=FeishuQRSetupResponse)
+async def poll_feishu_qr_setup(session_id: str, request: Request, response: Response) -> dict[str, Any]:
+    config = await _require_feishu_qr_setup(request)
+    response.headers["Cache-Control"] = "no-store"
+
+    async def apply(registration: FeishuAppRegistration) -> FeishuSetupOutcome:
+        return await _apply_feishu_registration(request, config, registration)
+
+    try:
+        return await _get_feishu_qr_setup(request).poll(_get_user_id(request), session_id, apply)
+    except QRLoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.delete("/feishu/qr-setup/{session_id}", status_code=204)
+async def cancel_feishu_qr_setup(session_id: str, request: Request) -> Response:
+    await _require_feishu_qr_setup(request)
+    try:
+        await _get_feishu_qr_setup(request).cancel(_get_user_id(request), session_id)
     except QRLoginError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
     return Response(status_code=204, headers={"Cache-Control": "no-store"})

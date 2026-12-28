@@ -25,6 +25,11 @@ export function providerUsesWechatQr(provider: ChannelProvider): boolean {
   );
 }
 
+/** Feishu scan setup is newer than setup metadata, so it must be announced. */
+export function providerUsesFeishuQr(provider: ChannelProvider): boolean {
+  return provider.provider === "feishu" && provider.setup_mode === "feishu_qr";
+}
+
 export function channelConnectionLabel(connection: ChannelConnection): string {
   function identity(name?: string | null, id?: string | null) {
     if (!name) return id;

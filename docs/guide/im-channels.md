@@ -240,6 +240,8 @@ DINGTALK_CLIENT_SECRET=your_client_secret
 
 **Feishu / Lark Setup**
 
+With `channel_connections` enabled, an administrator can choose **Scan QR code** for Feishu in **Settings > Channels** instead of the steps below. The scan creates or selects a bot, saves its credentials and links the scanning account. See [Feishu / Lark QR setup](../../backend/docs/IM_CHANNEL_CONNECTIONS.md#feishu--lark-qr-setup). To configure the app by hand:
+
 1. Create an app on [Feishu Open Platform](https://open.feishu.cn/) → enable **Bot** capability.
 2. Add permissions: `im:message`, `im:message.p2p_msg:readonly`, `im:resource`.
 3. Under **Events**, subscribe to `im.message.receive_v1` and select **Long Connection** mode.

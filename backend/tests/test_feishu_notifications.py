@@ -361,3 +361,23 @@ async def test_notification_sdk_send_runs_offloop_and_waits_for_ack(channel, can
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_private_chat_is_learned_from_the_greeting_receipt(channel):
+    create = channel._api_client.im.v1.message.create
+    create.return_value = SimpleNamespace(success=lambda: True, data=SimpleNamespace(chat_id="oc_private"))
+
+    assert await channel.open_private_chat("ou_scanner", owner_user_id="owner-1") == "oc_private"
+
+    [request] = create.call_args.args
+    assert request.receive_id_type == "open_id"
+    assert request.request_body.receive_id == "ou_scanner"
+    assert "Feishu bot is running" in request.request_body.content
+
+
+@pytest.mark.asyncio
+async def test_rejected_greeting_opens_no_private_chat(channel):
+    channel._api_client.im.v1.message.create.return_value = SimpleNamespace(success=lambda: False, code=230013)
+    with pytest.raises(RuntimeError, match="230013"):
+        await channel.open_private_chat("ou_scanner", owner_user_id="owner-1")

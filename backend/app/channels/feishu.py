@@ -795,7 +795,8 @@ class FeishuChannel(Channel):
         """
         await self._create_notification_message(receive_id, receive_id_type, "interactive", self._build_card_content(text_markdown), delivery_id)
 
-    async def _create_notification_message(self, receive_id: str, receive_id_type: Literal["open_id", "chat_id"], msg_type: str, content: str, delivery_id: str | None) -> None:
+    async def _create_notification_message(self, receive_id: str, receive_id_type: Literal["open_id", "chat_id"], msg_type: str, content: str, delivery_id: str | None) -> str | None:
+        """Send one message and return the chat that received it."""
         client = self._api_client
         if not self.is_running or not client:
             raise ChannelUnavailable("Feishu channel is not running")
@@ -806,6 +807,17 @@ class FeishuChannel(Channel):
         response = await self._call_notification_sdk(lambda: client.im.v1.message.create(request))
         if not response.success():
             raise RuntimeError(f"Feishu notification rejected: code={response.code}")
+        return self._non_empty_str(getattr(getattr(response, "data", None), "chat_id", None))
+
+    async def open_private_chat(self, open_id: str, *, owner_user_id: str) -> str | None:
+        """Greet a user who has not written to the bot yet and return the private chat's ID.
+
+        A scan yields only an ``open_id``, while bindings are looked up by sender
+        and chat. A message addressed to an ``open_id`` always lands in that
+        user's private chat, and its receipt is where Feishu reveals the chat ID.
+        """
+        text = await self._connect_reply_text("scan_ready", owner_user_id=owner_user_id)
+        return await self._create_notification_message(open_id, "open_id", "interactive", self._build_card_content(text), None)
 
     @staticmethod
     async def _call_notification_sdk(call: Callable[[], _T]) -> _T:

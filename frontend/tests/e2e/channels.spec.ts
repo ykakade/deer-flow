@@ -21,7 +21,7 @@ type MockChannelProvider = {
   configured: boolean;
   connectable: boolean;
   auth_mode: string;
-  setup_mode?: "credentials" | "wechat_qr";
+  setup_mode?: "credentials" | "wechat_qr" | "feishu_qr";
   proactive_notifications?: boolean;
   connection_status: string;
   personal_binding_enabled?: boolean;
@@ -1176,4 +1176,101 @@ test.describe("scheduled task updates per app", () => {
       ).toContainText(copy.unsupported);
     });
   }
+});
+
+test("Feishu QR setup links the scanner and falls back to a command", async ({
+  page,
+}, testInfo) => {
+  mockLangGraphAPI(page);
+  const feishu: MockChannelProvider = {
+    provider: "feishu",
+    display_name: "Feishu",
+    enabled: true,
+    configured: false,
+    connectable: false,
+    auth_mode: "binding_code",
+    setup_mode: "feishu_qr",
+    connection_status: "not_connected",
+    credential_fields: [
+      { name: "app_id", label: "App ID", type: "text", required: true },
+      {
+        name: "app_secret",
+        label: "App secret",
+        type: "password",
+        required: true,
+      },
+    ],
+  };
+  mockChannelsAPI(page, [feishu]);
+  let binding: "connected" | "manual" | null = null;
+  const session = {
+    id: "feishu-session",
+    status: "pending",
+    qrcode_content: "https://open.feishu.cn/page/launcher?user_code=AB-CD",
+    expires_in: 600,
+    poll_interval: 1,
+    provider: null,
+    binding: null,
+    error: null,
+  };
+  await page.route("**/api/channels/feishu/qr-setup", (route) =>
+    route.fulfill({ json: session }),
+  );
+  await page.route("**/api/channels/feishu/qr-setup/feishu-session", (route) =>
+    route.fulfill({ status: 204 }),
+  );
+  await page.route(
+    "**/api/channels/feishu/qr-setup/feishu-session/poll",
+    (route) =>
+      route.fulfill({
+        json: binding
+          ? {
+              ...session,
+              status: "confirmed",
+              binding,
+              provider: { ...feishu, configured: true, connectable: true },
+            }
+          : session,
+      }),
+  );
+  await page.route("**/api/channels/feishu/connect", (route) =>
+    route.fulfill({
+      json: {
+        provider: "feishu",
+        mode: "binding_code",
+        code: "feishu-code",
+        instruction: "Send /connect feishu-code to the bot.",
+        expires_in: 600,
+      },
+    }),
+  );
+
+  await page.goto("/workspace/chats/new");
+  const connect = page
+    .locator("[data-sidebar='sidebar']")
+    .getByRole("button", { name: "Connect", exact: true });
+  const dialog = page.getByRole("dialog");
+  await connect.click();
+  await expect(
+    dialog.getByRole("img", { name: "Feishu setup QR code" }),
+  ).toBeAttached();
+  await page.screenshot({
+    path: testInfo.outputPath("feishu-qr.png"),
+    animations: "disabled",
+  });
+  binding = "connected";
+  await expect(dialog.getByText("Feishu is connected")).toBeVisible();
+  await page.screenshot({
+    path: testInfo.outputPath("feishu-connected.png"),
+    animations: "disabled",
+  });
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await expect(dialog).toBeHidden();
+
+  binding = "manual";
+  await connect.click();
+  await dialog.getByRole("button", { name: "Link with a command" }).click();
+  await expect(
+    dialog.getByText("/connect feishu-code", { exact: true }),
+  ).toBeVisible();
 });

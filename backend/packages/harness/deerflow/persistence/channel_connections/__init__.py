@@ -9,6 +9,7 @@ from deerflow.persistence.channel_connections.model import (
 from deerflow.persistence.channel_connections.sql import (
     ChannelConnectionRepository,
     ChannelCredentialCipher,
+    ChannelIdentityConflict,
 )
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "ChannelConversationRow",
     "ChannelCredentialCipher",
     "ChannelCredentialRow",
+    "ChannelIdentityConflict",
     "ChannelOAuthStateRow",
 ]

@@ -1764,6 +1764,39 @@ export interface Translations {
     setupTitle: (name: string) => string;
     setupEditTitle: (name: string) => string;
     setupDescription: string;
+    feishuQr: {
+      login: string;
+      manual: string;
+      methodLabel: string;
+      description: string;
+      tokenTitle: string;
+      tokenDescription: string;
+      tokenHint: string;
+      privacy: string;
+      loading: string;
+      imageTitle: string;
+      waiting: string;
+      scan: string;
+      replaceHint: string;
+      expiredTitle: string;
+      expired: string;
+      failedTitle: string;
+      failed: string;
+      retry: string;
+      network: string;
+      invalid_response: string;
+      denied: string;
+      connectedTitle: string;
+      savedTitle: string;
+      binding: {
+        connected: string;
+        not_required: string;
+        conflict: string;
+        manual: string;
+      };
+      bind: string;
+      done: string;
+    };
     wechatQr: {
       restart: string;
       restartHint: string;

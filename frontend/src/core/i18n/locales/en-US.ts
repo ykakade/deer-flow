@@ -2073,6 +2073,47 @@ export const enUS: Translations = {
     unavailableShort: "Unavailable",
     setupTitle: (name: string) => `Connect ${name}`,
     setupEditTitle: (name: string) => `Modify ${name}`,
+    feishuQr: {
+      login: "Scan QR code",
+      manual: "Use app credentials",
+      methodLabel: "Connection method",
+      description: "Connect Feishu or Lark to your DeerFlow workspace.",
+      tokenTitle: "Connect an existing app",
+      tokenDescription:
+        "Enter the App ID and App secret from the Feishu or Lark developer console.",
+      tokenHint:
+        "No app yet? Choose Scan QR code to create one with your phone.",
+      privacy: "Credentials are saved only on your server.",
+      loading: "Generating QR code…",
+      imageTitle: "Feishu setup QR code",
+      waiting: "Waiting for scan",
+      scan: "Scan this code with Feishu or Lark, then confirm the bot. DeerFlow saves its credentials and links your account.",
+      replaceHint:
+        "Confirming a different bot replaces the current one. Everyone linked to the current bot must link again.",
+      expiredTitle: "QR code expired",
+      expired: "This QR code has expired. Generate a new one.",
+      failedTitle: "Unable to connect",
+      failed: "Feishu setup did not finish. Try again.",
+      retry: "Refresh QR code",
+      network: "Feishu is temporarily unreachable. Retrying automatically…",
+      invalid_response:
+        "Feishu returned an unexpected response. Refresh the QR code and try again.",
+      denied:
+        "The request was declined in Feishu. Refresh the QR code to try again.",
+      connectedTitle: "Feishu is connected",
+      savedTitle: "Feishu bot saved",
+      binding: {
+        connected:
+          "Your account is linked. You can now message your bot in Feishu.",
+        not_required: "You can now message your bot in Feishu.",
+        conflict:
+          "The bot is running, but the Feishu account that scanned the code is already linked to another DeerFlow user. That user must disconnect it first.",
+        manual:
+          "The bot is running, but your Feishu account could not be linked automatically.",
+      },
+      bind: "Link with a command",
+      done: "Done",
+    },
     wechatQr: {
       restart: "Scan again",
       restartHint:

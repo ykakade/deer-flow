@@ -84,6 +84,7 @@ CONNECT_REPLY_TEXT: dict[str, dict[str, str]] = {
         "invalid_link": "{provider} connection link is invalid or expired.",
         "incomplete": "{provider} connection could not be completed from this message.",
         "private_chat_only": "Please send the connection code in a private chat with the bot.",
+        "scan_ready": "Your {provider} bot is running. The DeerFlow page shows whether this account is linked.",
     },
     "zh-CN": {
         "connected": "{provider} 已连接到 DeerFlow。",
@@ -92,6 +93,7 @@ CONNECT_REPLY_TEXT: dict[str, dict[str, str]] = {
         "invalid_link": "{provider} 绑定链接无效或已过期。",
         "incomplete": "无法通过这条消息完成 {provider} 绑定。",
         "private_chat_only": "请在与机器人的私聊中发送绑定码。",
+        "scan_ready": "你的 {provider} 机器人已启动。请在 DeerFlow 页面查看账号是否已绑定。",
     },
 }
 

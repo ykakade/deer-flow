@@ -20,7 +20,7 @@ class ChannelDefinition:
     display_name: str
     adapter: str
     bind_mode: Literal["binding_code", "deep_link"] | None = "binding_code"
-    setup_mode: Literal["credentials", "wechat_qr"] = "credentials"
+    setup_mode: Literal["credentials", "wechat_qr", "feishu_qr"] = "credentials"
     uses_transport_lease: bool = True
     credential_fields: tuple[ChannelCredentialField, ...] = ()
     supports_streaming: bool = False
@@ -57,6 +57,7 @@ CHANNEL_DEFINITIONS: dict[str, ChannelDefinition] = {
     "feishu": ChannelDefinition(
         "Feishu",
         "app.channels.feishu:FeishuChannel",
+        setup_mode="feishu_qr",
         credential_fields=(
             ChannelCredentialField("app_id", "App ID"),
             ChannelCredentialField("app_secret", "App secret", secret=True),

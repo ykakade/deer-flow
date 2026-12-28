@@ -1952,3 +1952,204 @@ def test_qq_runtime_credentials_can_be_configured_from_browser(tmp_path):
             assert client.post("/api/channels/qq/connect").status_code == 200
     finally:
         anyio.run(close_engine)
+
+
+_FEISHU_BEGIN = [
+    {"supported_auth_methods": ["client_secret"]},
+    {"device_code": "private-device-code", "verification_uri_complete": "https://open.feishu.cn/page/launcher?user_code=AB-CD", "expires_in": 600, "interval": 5},
+]
+_FEISHU_CONFIRMED = {"client_id": "cli_new", "client_secret": "new-secret", "user_info": {"open_id": "ou_scanner", "tenant_brand": "feishu"}}
+
+
+class _FeishuTransport:
+    """A running Feishu channel whose private chat with the scanner is ``oc_private``."""
+
+    def __init__(self, chat_id="oc_private"):
+        self.open_private_chat = AsyncMock(return_value=chat_id)
+
+
+def _feishu_scan(monkeypatch, app, transport, confirmed=_FEISHU_CONFIRMED):
+    """Run one scan through the real routes and return (final response, restart mock)."""
+    from app.channels import service as channels
+    from app.channels.feishu_qr_setup import FeishuQRSetup
+
+    setup = FeishuQRSetup()
+    setup.request = AsyncMock(side_effect=[*_FEISHU_BEGIN, confirmed])
+    app.state.feishu_qr_setup = setup
+    restart = AsyncMock(return_value=True)
+    monkeypatch.setattr(channel_connections, "_restart_runtime_channel_if_available", restart)
+    monkeypatch.setattr(channel_connections, "_runtime_channel_running", lambda _provider: True)
+    service = SimpleNamespace(get_channel=lambda name: transport if name == "feishu" else None)
+    monkeypatch.setattr(channels, "get_channel_service", lambda: service)
+    with TestClient(app) as client:
+        started = client.post("/api/channels/feishu/qr-setup")
+        assert started.status_code == 200, started.text
+        assert started.headers["cache-control"] == "no-store"
+        assert "private-device-code" not in started.text
+        setup.session.next_poll_at = 0
+        result = client.post(f"/api/channels/feishu/qr-setup/{started.json()['id']}/poll")
+    return result, restart
+
+
+@pytest.fixture
+def feishu_repo(tmp_path):
+    import anyio
+
+    yield anyio.run(_make_repo, tmp_path)
+    anyio.run(close_engine)
+
+
+def _rows(repo, owner):
+    import anyio
+
+    return anyio.run(repo.list_connections, str(owner().id))
+
+
+def _connect(repo, owner, **identity):
+    import anyio
+
+    return anyio.run(partial(repo.upsert_connection, owner_user_id=str(owner().id), provider="feishu", **identity))
+
+
+def test_feishu_scan_saves_the_app_and_links_the_scanner(monkeypatch, feishu_repo):
+    app = _make_app(_enabled_connections_config(), feishu_repo, {"feishu": {"enabled": False, "card_interaction_enabled": True, "domain": "https://open.larksuite.com"}})
+    transport = _FeishuTransport()
+    result, restart = _feishu_scan(monkeypatch, app, transport)
+
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert (body["status"], body["binding"]) == ("confirmed", "connected")
+    assert body["provider"]["connection_status"] == "connected" and body["provider"]["setup_mode"] == "feishu_qr"
+    assert body["provider"]["credential_values"] == {"app_id": "cli_new", "app_secret": "********"}
+    assert "new-secret" not in result.text
+    saved = _channels(app)["feishu"]
+    assert saved["enabled"] is True and saved["app_secret"] == "new-secret"
+    assert saved["domain"] == "https://open.feishu.cn" and saved["card_interaction_enabled"] is True
+    restart.assert_awaited_once_with("feishu", saved)
+    transport.open_private_chat.assert_awaited_once_with("ou_scanner", owner_user_id=str(_user().id))
+    [row] = _rows(feishu_repo, _user)
+    assert (row["status"], row["external_account_id"], row["workspace_id"]) == ("connected", "ou_scanner", "oc_private")
+
+    # Inbound messages and notices must resolve this binding like a /connect one.
+    from app.channels.connection_identity import feishu_private_binding
+
+    assert feishu_private_binding(row)["chat_id"] == "oc_private"
+
+
+def test_feishu_scan_never_takes_an_account_from_another_user(monkeypatch, feishu_repo):
+    _connect(feishu_repo, _non_admin_user, external_account_id="ou_scanner", workspace_id="oc_other")
+    app = _make_app(_enabled_connections_config(), feishu_repo, {"feishu": {"enabled": True, "app_id": "cli_new", "app_secret": "old"}})
+    transport = _FeishuTransport()
+    result, _ = _feishu_scan(monkeypatch, app, transport)
+
+    assert (result.json()["status"], result.json()["binding"]) == ("confirmed", "conflict")
+    transport.open_private_chat.assert_not_awaited()
+    assert [row["status"] for row in _rows(feishu_repo, _non_admin_user)] == ["connected"]
+    assert _rows(feishu_repo, _user) == []
+
+
+@pytest.mark.parametrize("app_id,status", [("cli_new", "connected"), ("cli_old", "revoked")])
+def test_feishu_scan_ends_bindings_only_when_the_app_changes(monkeypatch, feishu_repo, app_id, status):
+    _connect(feishu_repo, _non_admin_user, external_account_id="ou_other", workspace_id="oc_other")
+    app = _make_app(_enabled_connections_config(), feishu_repo, {"feishu": {"enabled": True, "app_id": app_id, "app_secret": "old"}})
+    result, _ = _feishu_scan(monkeypatch, app, _FeishuTransport())
+
+    assert result.json()["binding"] == "connected"
+    assert [row["status"] for row in _rows(feishu_repo, _non_admin_user)] == [status]
+
+
+@pytest.mark.parametrize("problem", ["no_open_id", "not_running", "no_chat", "send_failed"])
+def test_feishu_scan_keeps_the_app_when_the_account_cannot_be_linked(monkeypatch, feishu_repo, problem):
+    app = _make_app(_enabled_connections_config(), feishu_repo, {})
+    transport = None if problem == "not_running" else _FeishuTransport(None if problem == "no_chat" else "oc_private")
+    if problem == "send_failed":
+        transport.open_private_chat.side_effect = RuntimeError("Feishu notification rejected: code=230013")
+    confirmed = {key: value for key, value in _FEISHU_CONFIRMED.items() if problem != "no_open_id" or key != "user_info"}
+    result, _ = _feishu_scan(monkeypatch, app, transport, confirmed)
+
+    assert (result.json()["status"], result.json()["binding"]) == ("confirmed", "manual")
+    assert result.json()["provider"]["connection_status"] == "not_connected"
+    assert _channels(app)["feishu"]["app_secret"] == "new-secret"
+    assert _rows(feishu_repo, _user) == []
+
+
+def test_feishu_scan_needs_no_binding_without_login(monkeypatch):
+    for name, value in {"DEER_FLOW_AUTH_DISABLED": "1", "DEER_FLOW_ENV": "local", "ENVIRONMENT": "local"}.items():
+        monkeypatch.setenv(name, value)
+    transport = _FeishuTransport()
+    result, _ = _feishu_scan(monkeypatch, _make_app(_enabled_connections_config(), None, {}), transport)
+    assert (result.json()["status"], result.json()["binding"]) == ("confirmed", "not_required")
+    transport.open_private_chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("operator_domain", [None, "https://open.feishu.example"])
+def test_pasted_feishu_app_does_not_inherit_the_scanned_domain(monkeypatch, feishu_repo, operator_domain):
+    operator = {"feishu": {"enabled": False, "domain": operator_domain}} if operator_domain else {}
+    app = _make_app(_enabled_connections_config(), feishu_repo, operator)
+    lark = {**_FEISHU_CONFIRMED, "user_info": {"open_id": "ou_scanner", "tenant_brand": "lark"}}
+    _feishu_scan(monkeypatch, app, _FeishuTransport(), lark)
+    assert _channels(app)["feishu"]["domain"] == "https://open.larksuite.com"
+    with TestClient(app) as client:
+        for app_id, domain in [("cli_new", "https://open.larksuite.com"), ("cli_pasted", operator_domain)]:
+            response = client.post("/api/channels/feishu/runtime-config", json={"values": {"app_id": app_id, "app_secret": "rotated"}})
+            assert response.status_code == 200, response.text
+            assert _channels(app)["feishu"].get("domain") == domain
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+def test_manual_feishu_change_ends_the_pending_scan(monkeypatch, method):
+    from app.channels import service as channels
+    from app.channels.feishu_qr_setup import FeishuQRSetup
+
+    monkeypatch.setattr(channels, "_channel_service", None)
+    app = _make_app(_enabled_connections_config(), None, _channels_config())
+    app.state.feishu_qr_setup = FeishuQRSetup()
+    app.state.feishu_qr_setup.request = AsyncMock(side_effect=_FEISHU_BEGIN)
+    with TestClient(app) as client:
+        session_id = client.post("/api/channels/feishu/qr-setup").json()["id"]
+        body = {"values": {"app_id": "manual", "app_secret": "manual"}} if method == "POST" else None
+        assert client.request(method, "/api/channels/feishu/runtime-config", json=body).status_code == 200
+        assert client.post(f"/api/channels/feishu/qr-setup/{session_id}/poll").status_code == 404
+
+
+@pytest.mark.parametrize("method,suffix", [("POST", ""), ("POST", "/session/poll"), ("DELETE", "/session")])
+@pytest.mark.parametrize("problem,status", [("member", 403), ("disabled", 400), ("workers", 503)])
+def test_feishu_qr_routes_refuse_before_calling_the_provider(monkeypatch, method, suffix, problem, status):
+    from app.channels.feishu_qr_setup import FeishuQRSetup
+
+    if problem == "workers":
+        monkeypatch.setenv("GATEWAY_WORKERS", "2")
+    config = ChannelConnectionsConfig.model_validate({"enabled": True, "feishu": {"enabled": problem != "disabled"}})
+    app = _make_app(config, None, user_factory=_non_admin_user if problem == "member" else _user)
+    setup = FeishuQRSetup()
+    setup.request = AsyncMock()
+    app.state.feishu_qr_setup = setup
+    with TestClient(app) as client:
+        assert client.request(method, f"/api/channels/feishu/qr-setup{suffix}").status_code == status
+    setup.request.assert_not_awaited()
+
+
+def test_feishu_scan_is_not_offered_when_its_secret_could_not_be_saved():
+    from app.channels.feishu_qr_setup import FeishuQRSetup
+
+    app = _make_app(ChannelConnectionsConfig.model_validate({"enabled": True, "feishu": {"enabled": True}}), None)
+    app.state.channel_runtime_config_store = SimpleNamespace(can_store_credentials=False)
+    app.state.feishu_qr_setup = FeishuQRSetup()
+    app.state.feishu_qr_setup.request = AsyncMock()
+    with TestClient(app) as client:
+        response = client.post("/api/channels/feishu/qr-setup")
+    assert response.status_code == 503 and "DEER_FLOW_CREDENTIALS_KEY" in response.json()["detail"]
+    app.state.feishu_qr_setup.request.assert_not_awaited()
+
+
+def test_feishu_scan_can_be_cancelled_and_restarted():
+    from app.channels.feishu_qr_setup import FeishuQRSetup
+
+    app = _make_app(_enabled_connections_config(), None, {})
+    app.state.feishu_qr_setup = FeishuQRSetup()
+    app.state.feishu_qr_setup.request = AsyncMock(side_effect=[*_FEISHU_BEGIN, *_FEISHU_BEGIN])
+    with TestClient(app) as client:
+        first = client.post("/api/channels/feishu/qr-setup").json()["id"]
+        assert client.delete(f"/api/channels/feishu/qr-setup/{first}").status_code == 204
+        assert client.delete(f"/api/channels/feishu/qr-setup/{first}").status_code == 404
+        assert client.post("/api/channels/feishu/qr-setup").json()["id"] != first

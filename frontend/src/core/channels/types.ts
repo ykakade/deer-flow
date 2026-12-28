@@ -19,7 +19,7 @@ export interface ChannelProvider {
   personal_binding_enabled?: boolean;
   unavailable_reason?: string | null;
   auth_mode: string;
-  setup_mode?: "credentials" | "wechat_qr";
+  setup_mode?: "credentials" | "wechat_qr" | "feishu_qr";
   connection_status: string;
   credential_fields: ChannelCredentialField[];
   credential_values?: ChannelRuntimeConfigValues;
@@ -90,4 +90,26 @@ export type WechatQRLoginSession = {
   qrcode_content: string;
   expires_in: number;
   provider: ChannelProvider | null;
+};
+
+/** How the account that scanned a Feishu code relates to the current user. */
+export type FeishuQRBinding =
+  | "connected"
+  /** Local mode without login routes messages to the default user. */
+  | "not_required"
+  /** Another DeerFlow user holds this account; it is never taken over. */
+  | "conflict"
+  /** The app works, but the user still has to send a `/connect` code. */
+  | "manual";
+
+export type FeishuQRSetupSession = {
+  id: string;
+  status: "pending" | "confirmed" | "expired" | "failed";
+  qrcode_content: string;
+  expires_in: number;
+  /** Seconds to wait before the next poll. The provider can raise it. */
+  poll_interval: number;
+  provider: ChannelProvider | null;
+  binding: FeishuQRBinding | null;
+  error: "network" | "invalid_response" | "denied" | null;
 };

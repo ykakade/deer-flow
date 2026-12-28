@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 from contextlib import asynccontextmanager
 from inspect import unwrap
 from pathlib import Path
@@ -287,16 +288,18 @@ async def test_channels_config_is_read_off_the_loop(monkeypatch: pytest.MonkeyPa
     assert reads.on_loop == [False]
 
 
-async def test_wechat_qr_login_reads_the_deployment_config_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("provider", ["wechat", "feishu"])
+async def test_qr_setup_reads_the_deployment_config_off_the_loop(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
     reads = _ConfigRead(object())
     monkeypatch.setattr(channel_connections, "_get_app_config", reads)
     monkeypatch.setattr(channel_connections, "require_admin_user", AsyncMock())
     monkeypatch.setattr(channel_connections, "multi_instance_declaration", lambda _config: "deployment.multi_instance")
     monkeypatch.setenv("GATEWAY_WORKERS", "1")
-    config = ChannelConnectionsConfig(enabled=True, wechat={"enabled": True})
+    config = ChannelConnectionsConfig(enabled=True, **{provider: {"enabled": True}})
+    require = {"wechat": channel_connections._require_wechat_qr_login, "feishu": channel_connections._require_feishu_qr_setup}[provider]
 
     with pytest.raises(HTTPException) as exc_info:
-        await channel_connections._require_wechat_qr_login(_request(channel_connections_config=config))
+        await require(_request(channel_connections_config=config))
 
     assert exc_info.value.status_code == 503
     assert reads.on_loop == [False]
@@ -391,3 +394,22 @@ async def test_config_read_recorder_trips_the_gate_on_the_loop(monkeypatch: pyte
         projects._projects_config()
 
     assert reads.on_loop == [True]
+
+
+async def test_feishu_qr_request_builds_its_client_off_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Building an httpx client reads the CA bundle; the request itself is async."""
+    import httpx
+
+    from app.channels import feishu_qr_setup
+
+    built_in: list[int] = []
+    client = httpx.AsyncClient
+
+    def build(**options):
+        built_in.append(threading.get_ident())
+        return client(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"ok": True})), **options)
+
+    monkeypatch.setattr(feishu_qr_setup.httpx, "AsyncClient", build)
+
+    assert await feishu_qr_setup.FeishuQRSetup().request("feishu", {"action": "init"}) == {"ok": True}
+    assert len(built_in) == 1 and built_in[0] != threading.get_ident()

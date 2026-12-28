@@ -614,6 +614,47 @@ parameters.
 References: [Python SSL trust paths](https://docs.python.org/3.12/library/ssl.html#ssl.get_default_verify_paths),
 [Requests CA bundles](https://requests.readthedocs.io/en/latest/user/advanced/#ssl-cert-verification).
 
+### Feishu / Lark QR setup
+
+An administrator can connect Feishu or Lark from **Settings > Channels** without
+opening the developer console. DeerFlow shows a QR code, the administrator scans
+it and confirms a bot, and the Gateway then does the following:
+
+1. It saves the App ID, App secret and API domain (`open.feishu.cn` or
+   `open.larksuite.com`) in the runtime channel configuration and starts the
+   channel. The secret never reaches the browser.
+2. It sends one greeting from the bot to the account that scanned the code. The
+   reply from Feishu contains the private chat ID, so DeerFlow can record the same
+   binding that a private `/connect <code>` records.
+
+The dialog reports the result of step 2:
+
+| `binding` | Meaning |
+| --- | --- |
+| `connected` | The scanning account is linked to the current DeerFlow user. |
+| `not_required` | Login is disabled, so messages go to the default user. |
+| `conflict` | Another DeerFlow user holds this account. DeerFlow does not send a greeting and does not change that binding. The other user must disconnect it first. |
+| `manual` | The channel is saved, but the account was not linked, for example because the greeting was rejected. Link it with `/connect <code>`. |
+
+Feishu issues open IDs per app. If the scan selects a different app than the
+configured one, DeerFlow revokes all existing Feishu bindings, because they can no
+longer match a message. Each user must link again. To connect a different bot
+later, edit the Feishu channel and choose **Scan QR code**. To remove it,
+disconnect the channel. Pasting credentials for another app restores the `domain`
+from `config.yaml`.
+
+Limits:
+
+- A code is valid for ten minutes at most. A cancel, a manual save or a disconnect
+  ends the session, and a later confirmation is ignored.
+- The session lives in one process. With several workers or Gateway instances the
+  routes return 503; enter the App ID and App secret instead.
+- The Gateway needs outbound HTTPS access to `accounts.feishu.cn`, and to
+  `accounts.larksuite.com` for Lark tenants.
+- The routes are `POST /api/channels/feishu/qr-setup`,
+  `POST /api/channels/feishu/qr-setup/{id}/poll` and
+  `DELETE /api/channels/feishu/qr-setup/{id}`. All of them require an administrator.
+
 ### Feishu scheduled-task notifications
 
 Feishu/Lark sends scheduled-task result and lifecycle notices as static Markdown
@@ -623,7 +664,8 @@ reports this through `proactive_notifications`. Manual trial runs stay silent.
 
 The configured app needs bot messaging permission (`im:message:send_as_bot`, or
 its broader `im:message` alternative), and the recipient must be in its available
-scope. Complete `/connect <code>` in a private chat with the same app. The outbox
+scope. Complete `/connect <code>` in a private chat with the same app, or link the
+account with the QR setup above. The outbox
 keeps the application-scoped `open_id` as its identity; delivery prefers that
 owner's currently connected, explicitly recorded private-chat address. Group
 chats are never used for these personal notices. Older bindings without recorded

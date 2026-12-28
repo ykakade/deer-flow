@@ -21,6 +21,7 @@ from deerflow.persistence.channel_connections import (
     ChannelConversationRow,
     ChannelCredentialCipher,
     ChannelCredentialRow,
+    ChannelIdentityConflict,
     ChannelOAuthStateRow,
 )
 from deerflow.persistence.channel_connections.sql import _UPSERT_MAX_ATTEMPTS
@@ -137,6 +138,41 @@ class TestChannelConnectionRepository:
         assert resolved is not None
         assert resolved["owner_user_id"] == "bob"
         assert resolved["id"] == bob["id"]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    async def test_upsert_without_transfer_keeps_the_active_owner(self, repo):
+        from functools import partial
+
+        identity = {"provider": "feishu", "external_account_id": "ou_shared"}
+        alice = await repo.upsert_connection(owner_user_id="alice", workspace_id="oc_group", **identity)
+        claim = partial(repo.upsert_connection, owner_user_id="bob", workspace_id="oc_private", allow_transfer=False, **identity)
+
+        # The account is taken even though the other binding is for another chat.
+        assert await repo.account_has_other_owner(owner_user_id="bob", **identity)
+        assert not await repo.account_has_other_owner(owner_user_id="alice", **identity)
+        with pytest.raises(ChannelIdentityConflict):
+            await claim()
+        assert await repo.list_connections("bob") == []
+        assert (await repo.list_connections("alice"))[0]["status"] == "connected"
+
+        await repo.disconnect_connection(connection_id=alice["id"], owner_user_id="alice")
+        assert (await claim())["status"] == "connected"
+        assert (await claim())["status"] == "connected"
+        assert len(await repo.list_connections("bob")) == 1
+
+    @pytest.mark.anyio
+    async def test_concurrent_claims_without_transfer_admit_one_owner(self, repo):
+        async def claim(owner: str):
+            try:
+                await repo.upsert_connection(owner_user_id=owner, provider="feishu", external_account_id="ou_shared", workspace_id="oc_private", allow_transfer=False)
+            except ChannelIdentityConflict:
+                return None
+            return owner
+
+        winners = [owner for owner in await asyncio.gather(*(claim(f"user-{index}") for index in range(5))) if owner]
+        assert len(winners) == 1
+        assert [row["status"] for row in await repo.list_connections(winners[0])] == ["connected"]
 
     @pytest.mark.anyio
     async def test_active_identity_unique_index_rejects_second_connected_owner(self, repo):

@@ -13,6 +13,9 @@ import {
   cancelWechatQRLogin,
   pollWechatQRLogin,
   startWechatQRLogin,
+  cancelFeishuQRSetup,
+  pollFeishuQRSetup,
+  startFeishuQRSetup,
   configureChannelProvider,
   connectChannelProvider,
   getChannelConnectStatus,
@@ -295,4 +298,31 @@ test("submits a pairing code in the request body, never the URL", async () => {
       body: JSON.stringify({ verify_code: "123456" }),
     },
   );
+});
+
+test("Feishu QR requests escape the session ID and tolerate an ended session", async () => {
+  const session = { id: "qr/id", status: "pending" };
+  mockedFetch.mockResolvedValueOnce(jsonResponse(200, session));
+  await expect(startFeishuQRSetup()).resolves.toEqual(session);
+  expect(mockedFetch).toHaveBeenLastCalledWith(
+    "/backend/api/channels/feishu/qr-setup",
+    { method: "POST" },
+  );
+  const { signal } = new AbortController();
+  mockedFetch.mockResolvedValueOnce(jsonResponse(200, session));
+  await pollFeishuQRSetup(session.id, signal);
+  expect(mockedFetch).toHaveBeenLastCalledWith(
+    "/backend/api/channels/feishu/qr-setup/qr%2Fid/poll",
+    { method: "POST", signal },
+  );
+  mockedFetch.mockResolvedValueOnce(jsonResponse(404, { detail: "gone" }));
+  await expect(cancelFeishuQRSetup(session.id)).resolves.toBeUndefined();
+  expect(mockedFetch).toHaveBeenLastCalledWith(
+    "/backend/api/channels/feishu/qr-setup/qr%2Fid",
+    { method: "DELETE" },
+  );
+  mockedFetch.mockResolvedValueOnce(
+    jsonResponse(503, { detail: "one worker" }),
+  );
+  await expect(startFeishuQRSetup()).rejects.toThrow("one worker");
 });

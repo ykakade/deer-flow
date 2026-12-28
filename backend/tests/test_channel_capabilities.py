@@ -42,6 +42,7 @@ def test_catalog_separates_transport_credentials_from_setup_fields():
     assert [field.name for field in buzz.credential_fields if field.transport_required] == ["relay_url", "private_key"]
     assert [field.name for field in buzz.credential_fields if field.counts_as_credential] == ["private_key"]
     assert CHANNEL_DEFINITIONS["wechat"].setup_mode == "wechat_qr"
+    assert CHANNEL_DEFINITIONS["feishu"].setup_mode == "feishu_qr"
 
 
 def test_supported_notification_channels_push_proactively():

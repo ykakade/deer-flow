@@ -49,6 +49,10 @@ class BindingConfirmation:
     replayed: bool = False
 
 
+class ChannelIdentityConflict(RuntimeError):
+    """Another user holds an active binding for the external account."""
+
+
 class ChannelCredentialCipher(CredentialsCipher):
     """Historical constructors for the channel-credentials cipher.
 
@@ -142,10 +146,19 @@ class ChannelConnectionRepository:
         metadata: dict[str, Any] | None = None,
         status: str = "connected",
         binding_attempt_id: str | None = None,
+        allow_transfer: bool = True,
     ) -> dict[str, Any]:
+        """Create or refresh one binding.
+
+        A connected binding normally takes the identity over from its previous
+        owner. With ``allow_transfer=False`` it raises
+        :class:`ChannelIdentityConflict` instead, in the same transaction.
+        """
         confirming = binding_attempt_id is not None and status == "connected"
 
         async def write(session: AsyncSession) -> dict[str, Any]:
+            if not allow_transfer and await self._has_other_owner(session, owner_user_id=owner_user_id, provider=provider, external_account_id=external_account_id):
+                raise ChannelIdentityConflict(provider)
             attempt = None
             if confirming:
                 attempt = await session.scalar(
@@ -176,7 +189,21 @@ class ChannelConnectionRepository:
             await session.flush()
             return self._connection_to_dict(row)
 
-        return await self._write_connection(write, reserve_sqlite_writer=confirming)
+        return await self._write_connection(write, reserve_sqlite_writer=confirming or not allow_transfer)
+
+    async def _has_other_owner(self, session: AsyncSession, *, owner_user_id: str, provider: str, external_account_id: str | None) -> bool:
+        stmt = select(ChannelConnectionRow.id).where(
+            ChannelConnectionRow.provider == provider,
+            ChannelConnectionRow.external_account_id == self._normalize_optional_identity(external_account_id),
+            ChannelConnectionRow.owner_user_id != owner_user_id,
+            ChannelConnectionRow.status == "connected",
+        )
+        return await session.scalar(stmt.limit(1)) is not None
+
+    async def account_has_other_owner(self, *, owner_user_id: str, provider: str, external_account_id: str) -> bool:
+        """Whether another user holds an active binding for this account, in any chat."""
+        async with self.session_factory() as session:
+            return await self._has_other_owner(session, owner_user_id=owner_user_id, provider=provider, external_account_id=external_account_id)
 
     async def _write_connection[T](
         self,

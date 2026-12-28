@@ -159,6 +159,10 @@ export function useChannelConnectFlow(isAdmin: boolean) {
               if (!open) changeSetup(null);
             }}
             onConfigured={() => changeSetup(null)}
+            onBind={(provider) => {
+              changeSetup(null);
+              startConnect(provider);
+            }}
             onSubmit={submitConfig}
           />
         )}
