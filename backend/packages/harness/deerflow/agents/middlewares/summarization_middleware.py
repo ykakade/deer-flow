@@ -32,7 +32,7 @@ from deerflow.agents.middlewares.model_length_termination_detectors import Ollam
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
-from deerflow.config.summarization_config import DEFAULT_KEEP
+from deerflow.config.summarization_config import DEFAULT_KEEP, ContextSize
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
@@ -1378,6 +1378,18 @@ def _anchor_profile_max_input_tokens(model: Any) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
+def _trigger_clause(size: ContextSize, profile_model: Any) -> tuple[str, int | float]:
+    """Resolve one configured trigger against the run model's context window.
+
+    ``fallback_tokens`` lets one clause mean "a share of the window, or this many
+    tokens when the window is unknown". Two separate clauses cannot say that:
+    triggers are ORed, so an absolute clause would also cap every known window.
+    """
+    if size.fallback_tokens is not None and _anchor_profile_max_input_tokens(profile_model) is None:
+        return ("tokens", size.fallback_tokens)
+    return size.to_tuple()
+
+
 def _drop_unusable_fraction_clauses(
     profile_model: Any,
     trigger: Any,
@@ -1471,13 +1483,6 @@ def create_summarization_middleware(
     if not config.enabled:
         return None
 
-    trigger = None
-    if config.trigger is not None:
-        if isinstance(config.trigger, list):
-            trigger = [item.to_tuple() for item in config.trigger]
-        else:
-            trigger = config.trigger.to_tuple()
-
     default_name = resolved_app_config.models[0].name if getattr(resolved_app_config, "models", None) else None
     # The parent middleware uses one model for token counting and profile lookup.
     # That owner must be the model receiving the next lead/subagent request, not an
@@ -1491,6 +1496,13 @@ def create_summarization_middleware(
     if anchor_model is None:
         logger.warning("Summarization is enabled but no run-profile model could be constructed; compaction is unavailable for this build")
         return None
+
+    trigger = None
+    if config.trigger is not None:
+        if isinstance(config.trigger, list):
+            trigger = [_trigger_clause(item, anchor_model) for item in config.trigger]
+        else:
+            trigger = _trigger_clause(config.trigger, anchor_model)
 
     # A distinct explicit summary model owns generation only. Build it eagerly so
     # invalid provider/configuration errors remain visible at agent construction as
@@ -1509,7 +1521,8 @@ def create_summarization_middleware(
     # (``profile["max_input_tokens"]``) — the default for any third-party
     # OpenAI-compatible model whose ``context_window`` was not declared in
     # config.yaml (#3103: `trigger: fraction` used to fail the whole agent build).
-    # Degrade instead: drop the unusable fraction clauses (absolute ones survive)
+    # Clauses with ``fallback_tokens`` are already absolute at this point.
+    # Degrade the rest: drop the unusable fraction clauses (absolute ones survive)
     # and fall the keep policy back to its messages default. When every configured
     # trigger clause is dropped, construction continues with ``trigger=None`` —
     # the never-firing shape — so manual compaction (``/compact``, which runs with

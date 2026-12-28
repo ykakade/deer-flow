@@ -3,12 +3,14 @@ from __future__ import annotations
 import contextvars
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import yaml
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_buffer_string
@@ -2026,6 +2028,98 @@ def test_factory_fraction_only_trigger_degrades_to_manual_compaction_only(monkey
     assert result.summary_text == "summary"
 
 
+@pytest.mark.parametrize(("profile", "expected"), [(None, ("tokens", 32_000)), ({"max_input_tokens": 200_000}, ("fraction", 0.8))], ids=["unknown-window", "known-window"])
+@pytest.mark.parametrize("as_list", [False, True], ids=["single", "list"])
+def test_factory_fraction_trigger_uses_fallback_tokens_only_without_a_window(monkeypatch, caplog: pytest.LogCaptureFixture, profile, expected, as_list) -> None:
+    """``fallback_tokens`` stands in for an unknown window and never limits a known one."""
+    model = _StaticChatModel(profile=profile)
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: model)
+    clause = ContextSize(type="fraction", value=0.8, fallback_tokens=32_000)
+    cfg = _factory_app_config(("models0",), summarization_kwargs={"trigger": [clause] if as_list else clause})
+
+    with caplog.at_level("WARNING", logger="deerflow.agents.middlewares.summarization_middleware"):
+        middleware = create_summarization_middleware(app_config=cfg, run_model_name="models0")
+
+    assert middleware is not None
+    assert middleware.trigger == ([expected] if as_list else expected)
+    assert "fraction" not in caplog.text  # a configured fallback is not a degradation
+
+
+def test_factory_fallback_tokens_follows_the_run_model_not_the_summary_model(monkeypatch) -> None:
+    models = {"run-model": _StaticChatModel(), "summary-model": _StaticChatModel(profile={"max_input_tokens": 1_000_000})}
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda *, name=None, **_kwargs: models[name])
+    cfg = _factory_app_config(
+        ("run-model", "summary-model"),
+        summary_model_name="summary-model",
+        summarization_kwargs={"trigger": ContextSize(type="fraction", value=0.8, fallback_tokens=32_000)},
+    )
+
+    middleware = create_summarization_middleware(app_config=cfg, run_model_name="run-model")
+
+    assert middleware is not None
+    assert middleware.trigger == ("tokens", 32_000)
+
+
+def _shipped_summarization_config() -> SummarizationConfig:
+    example = Path(__file__).resolve().parents[2] / "config.example.yaml"
+    return SummarizationConfig(**yaml.safe_load(example.read_text(encoding="utf-8"))["summarization"])
+
+
+@pytest.mark.parametrize(
+    ("context_window", "threshold"),
+    [(None, 32_000), (32_000, 25_600), (128_000, 102_400), (200_000, 160_000), (1_000_000, 160_000)],
+)
+def test_shipped_trigger_follows_the_run_model_window(monkeypatch, context_window, threshold) -> None:
+    """``config.example.yaml`` protects small and unknown windows, uses larger ones, and stays bounded."""
+    model = _StaticChatModel(profile=None if context_window is None else {"max_input_tokens": context_window})
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: model)
+    cfg = _factory_app_config(("models0",))
+    cfg.summarization = _shipped_summarization_config()
+
+    middleware = create_summarization_middleware(app_config=cfg, run_model_name="models0")
+
+    assert middleware is not None
+    messages = [HumanMessage("hi")]
+    assert not middleware._should_summarize(messages, threshold - 1)
+    assert middleware._should_summarize(messages, threshold)
+
+
+def test_shipped_trigger_does_not_compact_before_nearly_every_call_of_a_large_window_model(monkeypatch) -> None:
+    """The provider-reported usage includes a prompt and tool schemas that compaction
+    cannot shrink. With a 32000-token trigger that overhead plus the retained tail
+    is over the threshold again right after a compaction."""
+    prompt_and_tools, result_tokens, turns = 17_000, 3_500, 48
+    model = _StaticChatModel(text="s" * 4_000, profile={"max_input_tokens": 200_000})
+    monkeypatch.setattr(_StaticChatModel, "_get_ls_params", lambda self, stop=None, **kwargs: {"ls_provider": "static"})
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kw: model)
+    cfg = _factory_app_config(("models0",))
+    cfg.summarization = _shipped_summarization_config()
+    middleware = create_summarization_middleware(app_config=cfg, run_model_name="models0")
+    assert middleware is not None
+
+    messages, summary, compactions = [HumanMessage("Read every file.", id="u")], None, 0
+    for turn in range(turns):
+        update = middleware.before_model({"messages": messages, "summary_text": summary}, _runtime())
+        if update:
+            compactions += 1
+            messages = [m for m in update["messages"] if not isinstance(m, RemoveMessage)]
+            summary = update["summary_text"]
+        size = prompt_and_tools + middleware.token_counter(messages) + len(summary or "") // 4
+        messages = [
+            *messages,
+            AIMessage(
+                "",
+                id=f"a{turn}",
+                tool_calls=[{"name": "read_file", "args": {"path": f"/{turn}"}, "id": f"c{turn}"}],
+                usage_metadata={"input_tokens": size, "output_tokens": 0, "total_tokens": size},
+                response_metadata={"model_provider": "static"},
+            ),
+            ToolMessage("x" * 4 * result_tokens, tool_call_id=f"c{turn}", id=f"r{turn}"),
+        ]
+
+    assert 1 <= compactions <= 2
+
+
 def test_factory_drops_only_fraction_clauses_and_keeps_absolute_ones(monkeypatch, caplog: pytest.LogCaptureFixture) -> None:
     """Mixed [fraction, messages] triggers degrade to the messages clause alone:
     construction succeeds and message-count compaction still fires."""
@@ -2131,6 +2225,18 @@ def test_context_size_rejects_fractional_message_counts() -> None:
         ContextSize(type="messages", value=1.5)
     with pytest.raises(ValidationError, match="messages ContextSize value must be a whole number"):
         ContextSize(type="messages", value=20.0)
+
+
+@pytest.mark.parametrize("size_type", ["tokens", "messages"])
+def test_context_size_rejects_fallback_tokens_on_absolute_types(size_type) -> None:
+    with pytest.raises(ValidationError, match="fallback_tokens only applies to a fraction trigger"):
+        ContextSize(type=size_type, value=50, fallback_tokens=32_000)
+
+
+def test_keep_rejects_fallback_tokens() -> None:
+    """A fraction keep degrades to the messages default, so the field would be ignored."""
+    with pytest.raises(ValidationError, match="summarization.trigger only"):
+        SummarizationConfig(keep={"type": "fraction", "value": 0.3, "fallback_tokens": 3000})
 
 
 def test_context_size_accepts_boundary_values() -> None:

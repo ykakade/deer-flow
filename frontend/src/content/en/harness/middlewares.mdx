@@ -205,12 +205,13 @@ summarization:
 
   # Trigger conditions — summarization runs when ANY threshold is met
   trigger:
-    - type: tokens # trigger when context exceeds N tokens
-      value: 32000
+    - type: fraction # trigger when context reaches X% of the run model's window
+      value: 0.8
+      fallback_tokens: 32000 # used only when the window is unknown
+    - type: tokens # trigger when context reaches N tokens
+      value: 160000
     # - type: messages  # trigger when there are more than N messages
     #   value: 50
-    # - type: fraction  # trigger when context exceeds X% of model max
-    #   value: 0.8
 
   # How much recent history to keep after summarization
   keep:
@@ -231,7 +232,7 @@ summarization:
 
 - `tokens`: triggers when the total token count in the conversation exceeds `value`.
 - `messages`: triggers when the number of messages exceeds `value`.
-- `fraction`: triggers when the context reaches `value` fraction of the model's maximum input token limit.
+- `fraction`: triggers when the context reaches `value` fraction of the run model's maximum input token limit. The limit comes from the model's `context_window` or its built-in provider profile. If neither is available, the clause uses `fallback_tokens`, or is dropped with a warning when that is unset.
 
 Multiple triggers can be listed; summarization runs when **any** of them fires.
 

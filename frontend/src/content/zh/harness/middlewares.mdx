@@ -193,12 +193,13 @@ summarization:
 
   # 触发条件——满足任意一个条件时运行摘要
   trigger:
-    - type: tokens # 当上下文超过 N 个 token 时触发
-      value: 32000
+    - type: fraction # 当上下文达到运行模型窗口的 X% 时触发
+      value: 0.8
+      fallback_tokens: 32000 # 仅在窗口未知时使用
+    - type: tokens # 当上下文达到 N 个 token 时触发
+      value: 160000
     # - type: messages  # 当消息数超过 N 时触发
     #   value: 50
-    # - type: fraction  # 当上下文达到模型最大输入的 X% 时触发
-    #   value: 0.8
 
   # 摘要后保留多少最近历史
   keep:
@@ -219,7 +220,7 @@ summarization:
 
 - `tokens`：当对话中总 token 数超过 `value` 时触发。
 - `messages`：当消息数超过 `value` 时触发。
-- `fraction`：当上下文达到模型最大输入 token 限制的 `value` 比例时触发。
+- `fraction`：当上下文达到运行模型最大输入 token 限制的 `value` 比例时触发。该限制取自模型的 `context_window` 或提供商内置的模型信息；两者都没有时使用 `fallback_tokens`，未设置则丢弃该条件并记录警告。
 
 **保留类型**：
 

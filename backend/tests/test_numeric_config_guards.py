@@ -14,7 +14,7 @@ from deerflow.config.run_events_config import RunEventsConfig
 from deerflow.config.sandbox_config import SandboxConfig, SandboxOwnershipConfig
 from deerflow.config.scheduler_config import SchedulerConfig
 from deerflow.config.subagents_config import CustomSubagentConfig, SubagentOverrideConfig, SubagentsAppConfig
-from deerflow.config.summarization_config import SummarizationConfig
+from deerflow.config.summarization_config import ContextSize, SummarizationConfig
 
 # --- test_boolean_guards ---
 
@@ -339,3 +339,15 @@ class TestTrimTokensToSummarizeGuard:
     def test_rejects_non_positive_and_boolean(self, bad: int | bool) -> None:
         with pytest.raises(ValidationError):
             SummarizationConfig(**{"trim_tokens_to_summarize": bad})
+
+
+class TestSummarizationFallbackTokensGuard:
+    @pytest.mark.parametrize("good", [None, 1, "32000"])
+    def test_accepts_positive_integers_and_none(self, good: int | str | None) -> None:
+        size = ContextSize(type="fraction", value=0.8, fallback_tokens=good)
+        assert size.fallback_tokens == (None if good is None else int(good))
+
+    @pytest.mark.parametrize("bad", [0, -1, True, 1.5, float("inf")])
+    def test_rejects_non_positive_non_integer_and_boolean(self, bad: int | float | bool) -> None:
+        with pytest.raises(ValidationError):
+            ContextSize(type="fraction", value=0.8, fallback_tokens=bad)

@@ -20,6 +20,16 @@ class ContextSize(BaseModel):
 
     type: ContextSizeType = Field(description="Type of context size specification")
     value: int | float = Field(description="Value for the context size specification")
+    fallback_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        description="Absolute token threshold that replaces a fraction trigger when the run model exposes no context window. Only valid on a fraction trigger; ignored while the window is known.",
+    )
+
+    @field_validator("fallback_tokens", mode="before")
+    @classmethod
+    def _reject_boolean_fallback_tokens(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="an integer")
 
     @model_validator(mode="after")
     def _validate_value_range(self) -> "ContextSize":
@@ -47,6 +57,8 @@ class ContextSize(BaseModel):
             raise ValueError(f"messages ContextSize value must be a whole number of messages (got {self.value!r}) — it slices the message list, so a float index would raise TypeError at compaction time")
         elif self.value <= 0:
             raise ValueError(f"{self.type} ContextSize value must be positive (got {self.value!r})")
+        if self.fallback_tokens is not None and self.type != "fraction":
+            raise ValueError(f"fallback_tokens only applies to a fraction trigger (got type {self.type!r}), because {self.type} thresholds need no context window")
         return self
 
     def to_tuple(self) -> tuple[ContextSizeType, int | float]:
@@ -73,7 +85,8 @@ class SummarizationConfig(BaseModel):
         description="One or more thresholds that trigger summarization. When any threshold is met, summarization runs. "
         "Examples: {'type': 'messages', 'value': 50} triggers at 50 messages, "
         "{'type': 'tokens', 'value': 4000} triggers at 4000 tokens, "
-        "{'type': 'fraction', 'value': 0.8} triggers at 80% of model's max input tokens",
+        "{'type': 'fraction', 'value': 0.8} triggers at 80% of the run model's max input tokens, "
+        "{'type': 'fraction', 'value': 0.8, 'fallback_tokens': 32000} does the same and triggers at 32000 tokens when that model's window is unknown",
     )
     keep: ContextSize = Field(
         default_factory=lambda: ContextSize(type=DEFAULT_KEEP[0], value=DEFAULT_KEEP[1]),
@@ -82,6 +95,16 @@ class SummarizationConfig(BaseModel):
         "{'type': 'tokens', 'value': 3000} keeps 3000 tokens, "
         "{'type': 'fraction', 'value': 0.3} keeps 30% of model's max input tokens",
     )
+
+    @field_validator("keep")
+    @classmethod
+    def _reject_keep_fallback_tokens(cls, value: ContextSize) -> ContextSize:
+        # A fraction keep without a window degrades to DEFAULT_KEEP, so accepting
+        # the field here would silently ignore it.
+        if value.fallback_tokens is not None:
+            raise ValueError("fallback_tokens applies to summarization.trigger only, not to keep")
+        return value
+
     trim_tokens_to_summarize: int | None = Field(
         default=4000,
         ge=1,

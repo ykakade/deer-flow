@@ -212,7 +212,17 @@ summarization:
    entry in `config.yaml`. Third-party OpenAI-compatible models carry no built-in
    capacity profile, so without a declared `context_window` the fraction clause
    is dropped with a warning at agent build — any remaining absolute clauses
-   (`tokens` / `messages`) keep working. Fraction-based `keep` uses the same run
+   (`tokens` / `messages`) keep working. Set `fallback_tokens` on the clause to
+   use an absolute threshold in that case instead:
+   ```yaml
+   trigger:
+     type: fraction
+     value: 0.8
+     fallback_tokens: 32000  # only when the run model's window is unknown
+   ```
+   `fallback_tokens` is a positive integer and is valid only on a fraction
+   trigger. A separate `tokens` clause is not equivalent: triggers are ORed, so
+   it would also limit models with a larger known window. Fraction-based `keep` uses the same run
    model profile and falls back to the documented message-count retention when
    that profile is unavailable.
 
@@ -224,6 +234,30 @@ trigger:
   - type: messages
     value: 50
 ```
+
+**Shipped default:** `config.example.yaml` triggers at 80% of the run model's
+window, at 32,000 tokens when the window is unknown, and at 160,000 tokens at
+the latest:
+```yaml
+trigger:
+  - type: fraction
+    value: 0.8
+    fallback_tokens: 32000
+  - type: tokens
+    value: 160000
+```
+
+| Run model's `context_window` | Effective trigger |
+| --- | --- |
+| Unknown | 32,000 |
+| 32,000 | 25,600 |
+| 128,000 | 102,400 |
+| 200,000 and larger | 160,000 |
+
+A later trigger means fewer compactions but larger requests in between. Lower
+the `tokens` clause to limit request size and cost. An existing `config.yaml`
+keeps its own `trigger`; replace a plain `tokens: 32000` clause with the block
+above to adopt this behavior.
 
 #### `keep`
 - **Type**: `ContextSize` object
@@ -342,6 +376,13 @@ The middleware intelligently preserves message context:
 3. **Fraction-based triggers**: Ideal when using multiple models
    - Automatically adapts to each model's capacity
    - Example: 0.8 (80% of model's max input tokens)
+   - Add `fallback_tokens` when some models have no known context window
+
+Provider-reported usage counts toward token and fraction triggers. It includes
+the system prompt and tool schemas, which compaction cannot shrink. Keep the
+threshold well above system prompt + tool schemas + summary + `keep`. Otherwise
+the next request is over the threshold again and compaction runs before nearly
+every model call.
 
 ### Choosing Retention Policy (`keep`)
 
@@ -412,7 +453,8 @@ The middleware intelligently preserves message context:
 **Solutions**:
 1. Use a faster model for summaries (e.g., `gpt-4o-mini`)
 2. Reduce `trim_tokens_to_summarize` to send less context
-3. Increase trigger thresholds to summarize less frequently
+3. Increase trigger thresholds to summarize less frequently, or declare
+   `context_window` on the run model so a fraction trigger can follow it
 
 ### Token Limit Errors
 
