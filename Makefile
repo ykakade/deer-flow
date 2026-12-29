@@ -1,6 +1,6 @@
 # DeerFlow - Unified Development Environment
 
-.PHONY: help config config-upgrade test-config-version check check-agent-guidance install extension-install extension-upgrade extension-list extension-enable extension-disable extension-remove setup doctor support-bundle detect-thread-boundaries detect-blocking-io dev dev-daemon dev-multi dev-multi-check dev-multi-down start start-daemon nginx stop up down prod-logs clean docker-init docker-start docker-start-nightly docker-stop-nightly docker-stop docker-logs docker-logs-frontend docker-logs-gateway docker-logs-redis setup-sandbox
+.PHONY: help config config-upgrade test-config-version check check-agent-guidance install extension-install extension-upgrade extension-list extension-enable extension-disable extension-remove extension-sbom setup doctor support-bundle detect-thread-boundaries detect-blocking-io dev dev-daemon dev-multi dev-multi-check dev-multi-down start start-daemon nginx stop up down prod-logs clean docker-init docker-start docker-start-nightly docker-stop-nightly docker-stop docker-logs docker-logs-frontend docker-logs-gateway docker-logs-redis setup-sandbox
 
 BASH ?= bash
 BACKEND_UV_RUN = cd backend && uv run
@@ -42,6 +42,7 @@ help:
 	@echo "  make extension-enable NAME=...   - Enable an installed extension"
 	@echo "  make extension-disable NAME=...  - Disable an extension without uninstalling it"
 	@echo "  make extension-remove NAME=...   - Uninstall a managed extension"
+	@echo "  make extension-sbom NAME=... [FORMAT=spdx-json] - Write the SBOM of an installed extension"
 	@echo "  make setup-sandbox   - Pre-pull sandbox container image (recommended)"
 	@echo "  make dev             - Start all services in development mode (with hot-reloading)"
 	@echo "  make dev-daemon      - Start dev services in background (daemon mode)"
@@ -148,6 +149,12 @@ extension-remove: export DEER_FLOW_EXTENSION_NAME := $(value NAME)
 extension-remove:
 	$(if $(and $(filter command line,$(origin NAME)),$(strip $(value NAME))),,$(error usage: make extension-remove NAME=<extension>))
 	@cd backend && uv run --frozen --no-group extensions deerflow extensions remove --name-env __deerflow_extension_name__
+
+extension-sbom: export DEER_FLOW_EXTENSION_NAME := $(value NAME)
+extension-sbom:
+	$(if $(and $(filter command line,$(origin NAME)),$(strip $(value NAME))),,$(error usage: make extension-sbom NAME=<extension> [FORMAT=cyclonedx-json|spdx-json]))
+	$(if $(and $(filter command line,$(origin FORMAT)),$(filter-out cyclonedx-json spdx-json,$(value FORMAT))),$(error FORMAT must be cyclonedx-json or spdx-json))
+	@cd backend && uv run --frozen --no-group extensions deerflow extensions sbom --name-env __deerflow_extension_name__ --format $(if $(filter command line,$(origin FORMAT)),$(firstword $(value FORMAT) cyclonedx-json),cyclonedx-json)
 
 # Pre-pull sandbox Docker image (optional but recommended)
 setup-sandbox:

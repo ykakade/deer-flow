@@ -17,13 +17,15 @@ import tomllib
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 from packaging.requirements import InvalidRequirement, Requirement
 
+from deerflow.extensions.sbom import DEFAULT_SBOM_FORMAT, ExtensionSbom, SbomStore
 from deerflow.utils.atomic_write import cleanup_failed_atomic_write
 from deerflow.utils.file_lock import retry_until_locked as _retry_until_locked
 
@@ -85,6 +87,10 @@ class InstalledExtension:
     name: str
     distribution: str
     use: str
+    # SBOM generation follows the committed change and never undoes it, so its
+    # outcome is reported beside the result instead of raised.
+    sboms: tuple[ExtensionSbom, ...] = field(default=(), compare=False)
+    sbom_errors: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -164,11 +170,18 @@ class ExtensionManager:
             legacy_config = self.backend_dir / "config.yaml"
             selected_config = root_config if root_config.is_file() or not legacy_config.is_file() else legacy_config
         self.config_path = selected_config.resolve()
+        runtime_home = os.environ.get("DEER_FLOW_HOME")
+        self._sboms = SbomStore(
+            (Path(runtime_home).expanduser() if runtime_home else self.backend_dir / ".deer-flow").resolve() / "extension-sboms",
+            _backend_python(self.backend_dir),
+        )
 
     def install(self, source: str, *, yes: bool = False, required: bool = False, replace: bool = False) -> InstalledExtension:
         """Install an extension source and enable its packaging entry point."""
         with _manager_lock(self.project_root):
-            return self._install(source, yes=yes, required=required, replace=replace)
+            installed = self._install(source, yes=yes, required=required, replace=replace)
+            sboms, errors = self._refresh_sboms(installed.distribution)
+            return dataclass_replace(installed, sboms=sboms, sbom_errors=errors)
 
     def upgrade(self, source: str, *, yes: bool = False) -> InstalledExtension:
         """Replace an installed extension source without dropping its private config or enabled state."""
@@ -347,6 +360,56 @@ class ExtensionManager:
 
         return InstalledExtension(name=name, distribution=distribution, use=use)
 
+    def generate_sbom(self, identifier: str, *, sbom_format: str = DEFAULT_SBOM_FORMAT) -> ExtensionSbom:
+        """Regenerate one stored SBOM from what is installed now."""
+        with _manager_lock(self.project_root):
+            _, plugins = self._read_plugins()
+            distribution = _managed_distribution(_find_plugin(plugins, identifier), identifier)
+            (sbom,) = self._generate_sboms(distribution, (sbom_format,))
+            return sbom
+
+    def _generate_sboms(self, distribution: str, formats: tuple[str, ...]) -> tuple[ExtensionSbom, ...]:
+        return self._sboms.generate(
+            distribution,
+            formats=formats,
+            extras=self._requested_extras(distribution),
+            excluded=_locked_exclusions(self.backend_dir / "uv.lock"),
+        )
+
+    def _refresh_sboms(self, changed: str) -> tuple[tuple[ExtensionSbom, ...], tuple[str, ...]]:
+        """Make every stored SBOM match the environment after *changed* was installed.
+
+        All extensions share one environment, so installing one can move a
+        dependency of another. Outdated documents are deleted before their
+        replacements are generated: a missing SBOM is visible, a wrong one is not.
+        """
+        written: list[ExtensionSbom] = []
+        errors: list[str] = []
+        changed = _normalize_distribution(changed)
+        try:
+            _, plugins = self._read_plugins()
+            configured = {_normalize_distribution(plugin["package"]) for plugin in plugins if isinstance(plugin, dict) and isinstance(plugin.get("package"), str)}
+            pending = {distribution: self._sboms.discard(distribution) for distribution in self._sboms.stored_distributions()}
+            pending[changed] = tuple(dict.fromkeys((DEFAULT_SBOM_FORMAT, *pending.get(changed, ()))))
+        except (OSError, ValueError) as exc:
+            return (), (f"{changed}: {exc}",)
+        for distribution, formats in pending.items():
+            if not formats or distribution not in configured:
+                continue
+            try:
+                written.extend(self._generate_sboms(distribution, formats))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                errors.append(f"{distribution}: {exc}")
+        return tuple(written), tuple(errors)
+
+    def _requested_extras(self, distribution: str) -> frozenset[str]:
+        """Extras the operator asked for, which only the declaration records."""
+        extras: set[str] = set()
+        for spec in _extension_dependencies(self.pyproject_path):
+            if _distribution_name_from_spec(spec) == _normalize_distribution(distribution):
+                extras |= Requirement(spec).extras
+        return frozenset(extras)
+
     def set_enabled(self, identifier: str, *, enabled: bool) -> str:
         """Enable or disable one configured extension without losing its config."""
         with _manager_lock(self.project_root):
@@ -367,9 +430,7 @@ class ExtensionManager:
     def _remove(self, identifier: str) -> str:
         original, plugins = self._read_plugins()
         plugin = _find_plugin(plugins, identifier)
-        distribution = plugin.get("package")
-        if not isinstance(distribution, str) or not distribution:
-            raise ValueError(f"configured extension {identifier!r} has no managed package metadata")
+        distribution = _managed_distribution(plugin, identifier)
         plugins.remove(plugin)
         if any(isinstance(candidate, dict) and _same_distribution(candidate.get("package"), distribution) for candidate in plugins):
             _write_plugins_block(self.config_path, original, plugins)
@@ -464,6 +525,10 @@ class ExtensionManager:
             raise
         if staging_root is not None:
             shutil.rmtree(staging_root, ignore_errors=True)
+        try:
+            self._sboms.discard(distribution)
+        except OSError:
+            logger.warning("could not delete the stored SBOMs of removed extension %s", distribution, exc_info=True)
         return str(plugin.get("name") or plugin.get("use") or identifier)
 
     def list_configured(self) -> tuple[ConfiguredExtension, ...]:
@@ -726,6 +791,16 @@ def _extension_dependencies(pyproject: Path) -> tuple[str, ...]:
     return tuple(dependency for dependency in dependencies if isinstance(dependency, str))
 
 
+def _locked_exclusions(lock_path: Path) -> tuple[str, ...]:
+    """Packages that `exclude-dependencies` kept out of the resolution."""
+    if not lock_path.is_file():
+        return ()
+    with lock_path.open("rb") as stream:
+        document = tomllib.load(stream)
+    excludes = document.get("manifest", {}).get("excludes", [])
+    return tuple(name for name in excludes if isinstance(name, str))
+
+
 def _uv_sources(pyproject: Path) -> dict[str, Any]:
     with pyproject.open("rb") as stream:
         document = tomllib.load(stream)
@@ -939,7 +1014,7 @@ def _first_json_array(stdout: str | None) -> Any:
 
 
 def _discover_installed_entry_point(backend_dir: Path, distribution: str) -> tuple[str, str]:
-    python = backend_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python = _backend_python(backend_dir)
     script = f"""\
 import json
 import sys
@@ -1061,6 +1136,17 @@ def _find_plugin(plugins: list[Any], identifier: str) -> dict[str, Any]:
     if len(matches) != 1:
         raise ValueError(f"expected exactly one configured extension matching {identifier!r}")
     return matches[0]
+
+
+def _managed_distribution(plugin: dict[str, Any], identifier: str) -> str:
+    distribution = plugin.get("package")
+    if not isinstance(distribution, str) or not distribution:
+        raise ValueError(f"configured extension {identifier!r} has no managed package metadata")
+    return distribution
+
+
+def _backend_python(backend_dir: Path) -> Path:
+    return backend_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
 def _controlled_uv_environment() -> dict[str, str]:

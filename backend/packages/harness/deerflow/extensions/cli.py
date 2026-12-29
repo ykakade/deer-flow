@@ -10,7 +10,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from deerflow.extensions.manager import ExtensionManager
+from deerflow.extensions.manager import ExtensionManager, InstalledExtension
+from deerflow.extensions.sbom import DEFAULT_SBOM_FORMAT, SBOM_FILENAMES, SYFT_VERSION
 
 _NAME_ENV = "DEER_FLOW_EXTENSION_NAME"
 _SOURCE_ENV = "DEER_FLOW_EXTENSION_SOURCE"
@@ -57,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
     remove = commands.add_parser("remove", help="uninstall an extension and remove its config entry")
     remove.add_argument("--name-env", action="store_true", help=argparse.SUPPRESS)
     remove.add_argument("name", help="extension name, distribution, or module:install entry point")
+    sbom = commands.add_parser("sbom", help=f"generate the SBOM of an installed extension with syft {SYFT_VERSION}")
+    sbom.add_argument("--name-env", action="store_true", help=argparse.SUPPRESS)
+    sbom.add_argument("name", help="extension name, distribution, or module:install entry point")
+    sbom.add_argument("--format", choices=tuple(SBOM_FILENAMES), default=DEFAULT_SBOM_FORMAT, help="document format (default: %(default)s)")
     return parser
 
 
@@ -80,6 +85,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return 2
             installed = manager.install(source, yes=trusted, required=args.required)
             print(f"Installed and enabled {installed.name} ({installed.distribution}). Restart DeerFlow to load it.")
+            _report_sboms(installed)
             return 0
         if args.command == "upgrade":
             source = _source_argument(args)
@@ -95,6 +101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return 2
             installed = manager.upgrade(source, yes=trusted)
             print(f"Upgraded {installed.name} ({installed.distribution}). Restart DeerFlow to load it.")
+            _report_sboms(installed)
             return 0
         if args.command == "disable":
             name = manager.set_enabled(_name_argument(args), enabled=False)
@@ -128,10 +135,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             name = manager.remove(_name_argument(args))
             print(f"Removed {name}. Restart DeerFlow to apply the change.")
             return 0
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        if args.command == "sbom":
+            sbom = manager.generate_sbom(_name_argument(args), sbom_format=args.format)
+            print(f"Wrote {sbom.path} ({sbom.package_count} packages).")
+            return 0
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"extension command failed: {exc}", file=sys.stderr)
         return 1
     raise AssertionError(f"unhandled extension command: {args.command}")
+
+
+def _report_sboms(installed: InstalledExtension) -> None:
+    for sbom in installed.sboms:
+        print(f"Wrote {sbom.path} ({sbom.package_count} packages).")
+    for error in installed.sbom_errors:
+        print(f"No SBOM was written for {error}", file=sys.stderr)
 
 
 def _name_argument(args: argparse.Namespace) -> str:

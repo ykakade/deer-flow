@@ -20,7 +20,8 @@ Run the `make` wrappers from the root of the DeerFlow checkout. Each one calls t
 | `make extension-list`                  | `deerflow extensions list`                                                      | Print configured extensions in load order                               |
 | `make extension-enable NAME=<name>`    | `deerflow extensions enable <name>`                                             | Set `enabled: true`                                                     |
 | `make extension-disable NAME=<name>`   | `deerflow extensions disable <name>`                                            | Set `enabled: false`; package and `config` stay                         |
-| `make extension-remove NAME=<name>`    | `deerflow extensions remove <name>`                                             | Remove the record, uninstall the package, delete its snapshot           |
+| `make extension-remove NAME=<name>`    | `deerflow extensions remove <name>`                                             | Remove the record, uninstall the package, delete its snapshot and SBOMs |
+| `make extension-sbom NAME=<name> [FORMAT=<format>]` | `deerflow extensions sbom <name> [--format <format>]`                | Write the [SBOM](#software-bill-of-materials) of an installed extension |
 
 Invoke the CLI directly as `uv run --frozen --no-group extensions deerflow extensions <command>`, which is what the wrappers do. Running it without the `extensions` dependency group means a broken or missing extension package cannot stop you from listing, disabling, or removing it.
 
@@ -206,6 +207,29 @@ All mutating commands for one checkout hold an exclusive lock on `.deer-flow/ext
 ### Lock audit
 
 A source that passes validation can still resolve to something the image build cannot reproduce, for example when `UV_FIND_LINKS` points uv at a local wheelhouse. After every `uv add` and `uv remove`, the manager scans `uv.lock`. Any absolute path, `file:` URL, or relative path outside the backend project, its workspace members, and `extensions/sources/` fails the whole operation with `uv.lock contains a local dependency source outside the backend Docker build context` and rolls it back. A loopback URL only produces a warning, `uv.lock records a loopback dependency source the backend Docker build cannot reach`, because it is a source you typed deliberately. It still will not resolve inside the image builder.
+
+## Software bill of materials
+
+The manager can write a software bill of materials (SBOM) for each extension: the extension itself plus every Python package it requires, directly or transitively, with the versions installed in this checkout. It uses [syft](https://github.com/anchore/syft) and needs exactly version 1.58.0, so that two documents differ only when the dependencies differ. Install that release from the [syft releases page](https://github.com/anchore/syft/releases/tag/v1.58.0) and put it on `PATH`, or set `DEER_FLOW_SYFT_PATH` to the executable. DeerFlow does not download it for you.
+
+`install` and `upgrade` write the SBOM after the change is committed. If syft is missing or fails, the extension stays installed and stderr shows `No SBOM was written for <package>: <reason>`. To write one later, or in another format:
+
+```bash
+make extension-sbom NAME=hello
+make extension-sbom NAME=hello FORMAT=spdx-json
+```
+
+| Format                     | File                                                               |
+| -------------------------- | ------------------------------------------------------------------ |
+| `cyclonedx-json` (default) | `<DEER_FLOW_HOME>/extension-sboms/<package>/sbom.cyclonedx.json`   |
+| `spdx-json`                | `<DEER_FLOW_HOME>/extension-sboms/<package>/sbom.spdx.json`        |
+
+`DEER_FLOW_HOME` defaults to `backend/.deer-flow`. The Gateway does not serve these files.
+
+- **Shared packages appear in every extension that needs them.** All extensions share the Gateway's environment, so a document can list packages that DeerFlow itself also uses. For the same reason, an install or upgrade also regenerates the stored SBOMs of the other extensions. One that cannot be regenerated is deleted, because it may no longer be correct.
+- **Changes made without the manager are not tracked.** After `git pull` and `make install`, run `make extension-sbom` again.
+- **Only Python packages are listed.** JavaScript bundled inside an extension's browser assets is not.
+- **Generation works offline** and does not look up vulnerabilities. Pass the file to a scanner for that, for example `grype sbom:<file>`.
 
 ## Deploying
 

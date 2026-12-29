@@ -106,6 +106,7 @@ def test_root_makefile_exposes_extension_management_commands() -> None:
         ("extension-enable", "deerflow extensions enable"),
         ("extension-disable", "deerflow extensions disable"),
         ("extension-remove", "deerflow extensions remove"),
+        ("extension-sbom", "deerflow extensions sbom"),
     ):
         recipe = _make_recipe(makefile, target)
         assert command in recipe
@@ -122,6 +123,7 @@ def test_extension_management_bootstrap_does_not_resolve_a_broken_extension_sour
         "extension-enable",
         "extension-disable",
         "extension-remove",
+        "extension-sbom",
     ):
         recipe = _make_recipe(makefile, target)
         assert "uv run --frozen --no-group extensions" in recipe, target
@@ -200,6 +202,7 @@ def test_root_extension_shortcuts_are_cross_platform_and_keep_trust_confirmation
         "extension-enable",
         "extension-disable",
         "extension-remove",
+        "extension-sbom",
     ):
         recipe = _make_recipe(makefile, target)
         assert "test -n" not in recipe, target
@@ -239,6 +242,7 @@ def test_root_extension_shortcuts_reject_ambient_environment_arguments() -> None
         ("extension-enable", "NAME", "--name-env __deerflow_extension_name__"),
         ("extension-disable", "NAME", "--name-env __deerflow_extension_name__"),
         ("extension-remove", "NAME", "--name-env __deerflow_extension_name__"),
+        ("extension-sbom", "NAME", "--name-env __deerflow_extension_name__"),
     ],
 )
 @_skip_without_make
@@ -273,6 +277,7 @@ def test_root_extension_shortcuts_keep_command_line_arguments_out_of_the_shell_r
         ("extension-enable", "NAME", "--name-env __deerflow_extension_name__"),
         ("extension-disable", "NAME", "--name-env __deerflow_extension_name__"),
         ("extension-remove", "NAME", "--name-env __deerflow_extension_name__"),
+        ("extension-sbom", "NAME", "--name-env __deerflow_extension_name__"),
     ],
 )
 @_skip_without_make
@@ -304,6 +309,24 @@ def test_root_extension_shortcuts_keep_values_out_of_the_cmd_recipe_on_windows(
     assert env_option in result.stdout
     assert "$DEER_FLOW_EXTENSION_" not in result.stdout
     assert "%DEER_FLOW_EXTENSION_" not in result.stdout
+
+
+@_skip_without_make
+def test_extension_sbom_shortcut_passes_only_known_formats_to_the_shell() -> None:
+    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["make", "--no-print-directory", "-n", "extension-sbom", "NAME=demo", *arguments],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert run().stdout.rstrip().endswith("--format cyclonedx-json")
+    assert run("FORMAT=spdx-json").stdout.rstrip().endswith("--format spdx-json")
+    rejected = run("FORMAT=spdx-json; printf injected")
+    assert rejected.returncode == 2
+    assert "FORMAT must be" in rejected.stderr
 
 
 def test_docker_dev_entrypoint_syncs_the_lock_before_runtime() -> None:

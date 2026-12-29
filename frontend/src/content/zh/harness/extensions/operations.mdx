@@ -20,7 +20,8 @@ import { Callout } from "nextra/components";
 | `make extension-list`                  | `deerflow extensions list`                                                      | 按加载顺序列出已配置的扩展                               |
 | `make extension-enable NAME=<name>`    | `deerflow extensions enable <name>`                                             | 设置 `enabled: true`                                    |
 | `make extension-disable NAME=<name>`   | `deerflow extensions disable <name>`                                            | 设置 `enabled: false`；包和 `config` 保留                |
-| `make extension-remove NAME=<name>`    | `deerflow extensions remove <name>`                                             | 删除记录、卸载包、删除其快照                             |
+| `make extension-remove NAME=<name>`    | `deerflow extensions remove <name>`                                             | 删除记录、卸载包、删除其快照和 SBOM                      |
+| `make extension-sbom NAME=<name> [FORMAT=<format>]` | `deerflow extensions sbom <name> [--format <format>]`                | 为已安装的扩展生成 [SBOM](#软件物料清单)                 |
 
 直接调用 CLI 的写法是 `uv run --frozen --no-group extensions deerflow extensions <command>`，包装命令就是这么做的。不带 `extensions` 依赖组运行，意味着一个坏掉或缺失的扩展包不会妨碍你列出、禁用或移除它。
 
@@ -206,6 +207,29 @@ extension table_prefix 'runs' would hide host-owned table(s) ['runs'] from alemb
 ### 锁文件审计
 
 一个通过了校验的来源，仍可能解析成镜像构建无法复现的东西，例如 `UV_FIND_LINKS` 让 uv 指向本地的 wheel 目录。每次 `uv add` 和 `uv remove` 之后，管理器都会扫描 `uv.lock`。任何绝对路径、`file:` URL，或位于 backend 项目、其 workspace 成员和 `extensions/sources/` 之外的相对路径，都会让整个操作以 `uv.lock contains a local dependency source outside the backend Docker build context` 失败并回滚。回环 URL 只产生一条警告 `uv.lock records a loopback dependency source the backend Docker build cannot reach`，因为那是你有意输入的来源。它在镜像构建器里仍然无法解析。
+
+## 软件物料清单
+
+管理器可以为每个扩展生成一份软件物料清单（SBOM）：包含扩展本身，以及它直接和间接依赖的所有 Python 包，版本以当前 checkout 中实际安装的为准。生成工具是 [syft](https://github.com/anchore/syft)，并且必须是 1.58.0 版本，这样两份文档只会因为依赖不同而不同。请从 [syft 发布页](https://github.com/anchore/syft/releases/tag/v1.58.0)安装该版本并放到 `PATH` 中，或用 `DEER_FLOW_SYFT_PATH` 指定可执行文件。DeerFlow 不会替你下载。
+
+`install` 和 `upgrade` 会在变更提交之后写入 SBOM。如果 syft 缺失或运行失败，扩展仍保持已安装状态，stderr 会显示 `No SBOM was written for <包>: <原因>`。需要稍后补写或换一种格式时：
+
+```bash
+make extension-sbom NAME=hello
+make extension-sbom NAME=hello FORMAT=spdx-json
+```
+
+| 格式                       | 文件                                                               |
+| -------------------------- | ------------------------------------------------------------------ |
+| `cyclonedx-json`（默认）   | `<DEER_FLOW_HOME>/extension-sboms/<包>/sbom.cyclonedx.json`        |
+| `spdx-json`                | `<DEER_FLOW_HOME>/extension-sboms/<包>/sbom.spdx.json`             |
+
+`DEER_FLOW_HOME` 默认是 `backend/.deer-flow`。Gateway 不对外提供这些文件。
+
+- **共享的包会出现在每个需要它的扩展里。** 所有扩展共用 Gateway 的环境，因此文档可能列出 DeerFlow 自身也在使用的包。出于同样的原因，安装或升级一个扩展时，也会重新生成其他扩展已保存的 SBOM。无法重新生成的会被删除，因为它可能已经不正确。
+- **不经过管理器的变更不会被跟踪。** 执行 `git pull` 和 `make install` 之后，请重新运行 `make extension-sbom`。
+- **只列出 Python 包。** 扩展浏览器资源中打包的 JavaScript 不在其中。
+- **生成过程可以离线进行**，也不会查询漏洞。需要时把文件交给扫描工具，例如 `grype sbom:<文件>`。
 
 ## 部署
 

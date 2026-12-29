@@ -22,6 +22,7 @@ from deerflow.extensions.cli import find_project_root
 from deerflow.extensions.loader import ExtensionSpec
 from deerflow.extensions.manager import (
     ExtensionManager,
+    InstalledExtension,
     _controlled_uv_environment,
     _detect_extra_flags,
     _retry_until_locked,
@@ -709,7 +710,7 @@ def test_mutating_operations_are_serialized_for_one_checkout(tmp_path: Path, mon
             assert release_first.wait(timeout=5)
         else:
             second_entered.set()
-        return source
+        return InstalledExtension(name=source, distribution=source, use=f"{source}:install")
 
     monkeypatch.setattr(ExtensionManager, "_install", _fake_install)
     first_manager = ExtensionManager(root)
@@ -721,8 +722,8 @@ def test_mutating_operations_are_serialized_for_one_checkout(tmp_path: Path, mon
         second = pool.submit(second_manager.install, "second", yes=True)
         assert not second_entered.wait(timeout=0.2)
         release_first.set()
-        assert first.result(timeout=5) == "first"
-        assert second.result(timeout=5) == "second"
+        assert first.result(timeout=5).name == "first"
+        assert second.result(timeout=5).name == "second"
 
     assert second_entered.is_set()
 
