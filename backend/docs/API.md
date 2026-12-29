@@ -908,6 +908,34 @@ list, and an empty list ends sharing.
 Sharing a definition grants no credentials: [MCP agent grants](MCP_SERVER.md#runtime-grants)
 still list each user as an owner.
 
+### Managing another account's Custom Agents
+
+A signed-in system administrator can pass a single `owner_user_id` query parameter to
+`GET /api/agents` and to `GET`, `PUT` and `DELETE /api/agents/{name}`. Use the local
+account UUID from `GET /api/v1/admin/users`. For example,
+`GET /api/agents?owner_user_id=<uuid>` lists that account's agents, and
+`PUT /api/agents/reviewer?owner_user_id=<uuid>` with `{"model": "deepseek-v3"}` moves
+its `reviewer` agent to another model.
+
+- The administrator also needs the endpoint's usual route permission. Personal access
+  tokens, internal credentials, auth-disabled identities and ordinary users cannot
+  select an owner and receive `403`.
+- The selection covers the agents the account owns, also when the account is disabled.
+  Agents shared with the account through a group return `404`; select their owner
+  instead. Omit the parameter for the usual personal response.
+- A list leaves `soul` empty (`null`). The detail and update responses include it.
+- The agent keeps its owner. An update follows the rules of a personal one, so omitted
+  fields and operator-managed settings such as `github` stay as they are, and it
+  applies to the next run. A delete also removes the agent's memory.
+- An invalid or repeated selector returns `422`. An unknown account returns `404`, and
+  an existing account without agents returns an empty list. Other `/api/agents`
+  operations (create, import, export, name check, shares) and the `/api/user-profile`
+  routes reject the parameter with `422`.
+
+Keep `INFO` logging enabled in the Gateway to capture the audit trail. Each selection
+that reaches the router logs the actor, operation, agent name, outcome, trace ID, the
+target UUID once validated, and whether a change was committed.
+
 ### Custom Agent errors
 
 **Error behavior:**

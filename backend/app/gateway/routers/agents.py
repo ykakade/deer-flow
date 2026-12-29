@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import re
+import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal, NoReturn
 
@@ -11,8 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.gateway.auth.user_provisioning import is_usable_group_name
 from app.gateway.authz import require_permission
-from app.gateway.deps import get_config, require_admin_user
+from app.gateway.deps import get_config, get_user_repository, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
+from app.gateway.routers.auth import require_session_source
 from deerflow.agents.memory.manager import get_memory_manager
 from deerflow.config.agents_api_config import get_agents_api_config
 from deerflow.config.agents_config import (
@@ -38,10 +41,43 @@ from deerflow.persistence.agents import (
 )
 from deerflow.persistence.agents.file import FileAgentStore
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.trace_context import get_current_trace_id
 from deerflow.utils.host_paths import windows_incompatible_segment
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api", tags=["agents"])
+
+
+async def _audit_owner_selection(request: Request) -> AsyncIterator[None]:
+    """Log every request that names another agent owner, and refuse it on routes that ignore the name."""
+    if "owner_user_id" not in request.query_params:
+        yield
+        return
+
+    endpoint = request.scope["endpoint"]
+    status = None
+    try:
+        # An ignored selector on a mutation would silently act on the caller's own agent.
+        if endpoint not in (list_agents, get_agent, update_agent, delete_agent):
+            raise HTTPException(status_code=422, detail="This operation does not accept owner_user_id")
+        yield
+        status = "ok"
+    except HTTPException as exc:
+        status = exc.status_code
+        raise
+    finally:
+        logger.info(
+            "Agent owner selection action=%s actor=%s owner=%s agent=%r status=%s committed=%s trace=%r",
+            endpoint.__name__,
+            getattr(getattr(request.state, "user", None), "id", None),
+            getattr(request.state, "agent_owner_id", None),
+            request.path_params.get("name", "")[:128],
+            status or "incomplete",
+            getattr(request.state, "agent_change_committed", False),
+            get_current_trace_id(),
+        )
+
+
+router = APIRouter(prefix="/api", tags=["agents"], dependencies=[Depends(_audit_owner_selection)])
 
 
 AGENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
@@ -324,15 +360,44 @@ def _configured_tool_group_names(config: AppConfig) -> list[str]:
     return list(dict.fromkeys(group.name for group in config.tool_groups))
 
 
+async def _agent_owner_id(request: Request, owner_user_id: str | None) -> str:
+    """Return whose agents the request addresses: the caller's, or those of the account an administrator names."""
+    if owner_user_id is None:
+        return get_effective_user_id()
+
+    require_session_source(request)
+    await require_admin_user(request, detail="Selecting an agent owner requires an administrator")
+    if len(request.query_params.getlist("owner_user_id")) != 1:
+        raise HTTPException(status_code=422, detail="Provide exactly one owner_user_id")
+    try:
+        owner_id = str(uuid.UUID(owner_user_id))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="owner_user_id must be a user UUID") from None
+
+    request.state.agent_owner_id = owner_id
+    try:
+        owner = await get_user_repository().get_user_by_id(owner_id)
+    except Exception:
+        logger.exception("Agent owner lookup failed")
+        raise HTTPException(status_code=503, detail="User lookup is unavailable") from None
+    if owner is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return owner_id
+
+
 async def _reject_shared_agent(name: str, user_id: str) -> None:
     """Refuse a change to an agent the caller only has through a group."""
     if await asyncio.to_thread(shared_agent_owner, name, user_id=user_id) is not None:
         raise HTTPException(status_code=403, detail=f"Agent '{name}' is shared with you by an administrator and can only be changed by its owner")
 
 
-async def _raise_not_owned(name: str, user_id: str) -> NoReturn:
-    """Say why an edit found no agent of the caller: it is shared with them, or there is none."""
-    await _reject_shared_agent(name, user_id)
+async def _raise_not_owned(name: str, user_id: str, *, selected: bool = False) -> NoReturn:
+    """Say why an edit found no agent of the caller: it is shared with them, or there is none.
+
+    For an owner an administrator selected, a shared agent is simply not theirs.
+    """
+    if not selected:
+        await _reject_shared_agent(name, user_id)
     raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
 
 
@@ -353,22 +418,29 @@ async def _persist_new_agent(body: AgentCreateRequest, normalized_name: str, use
     "/agents",
     response_model=AgentsListResponse,
     summary="List Custom Agents",
-    description="List all custom agents available in the agents directory, including their soul content.",
+    description="List all custom agents available in the agents directory, including their soul content. An administrator can list another account's own agents, without soul content, with owner_user_id.",
 )
 @require_permission("agents", "read")
-async def list_agents(request: Request) -> AgentsListResponse:
+async def list_agents(request: Request, owner_user_id: str | None = None) -> AgentsListResponse:
     """List all custom agents.
+
+    Args:
+        request: The FastAPI request.
+        owner_user_id: Account whose own agents an administrator lists.
 
     Returns:
         List of all custom agents with their metadata and soul content.
     """
     _require_agents_api_enabled()
 
-    user_id = get_effective_user_id()
+    user_id = await _agent_owner_id(request, owner_user_id)
 
     def _list() -> AgentsListResponse:
         # Worker thread: the store reads are filesystem IO (file backend) or DB
         # round trips (db backend) and must stay off the event loop.
+        if owner_user_id is not None:
+            # Agents shared with the account belong to someone else, so they are left out.
+            return AgentsListResponse(agents=[_agent_to_response(AgentDefinition(config)).model_copy(update={"soul": None}) for config in get_agent_store().list(user_id=user_id)])
         return AgentsListResponse(agents=[_agent_to_response(agent) for agent in list_agent_definitions(user_id=user_id)])
 
     try:
@@ -516,11 +588,13 @@ async def export_agent_package(name: str, request: Request, response: Response) 
     description="Retrieve details and SOUL.md content for a specific custom agent.",
 )
 @require_permission("agents", "read")
-async def get_agent(name: str, request: Request) -> AgentResponse:
+async def get_agent(name: str, request: Request, owner_user_id: str | None = None) -> AgentResponse:
     """Get a specific custom agent by name.
 
     Args:
         name: The agent name.
+        request: The FastAPI request.
+        owner_user_id: Account whose own agent an administrator reads.
 
     Returns:
         Agent details including SOUL.md content.
@@ -531,10 +605,12 @@ async def get_agent(name: str, request: Request) -> AgentResponse:
     _require_agents_api_enabled()
     _validate_agent_name(name)
     name = _normalize_agent_name(name)
-    user_id = get_effective_user_id()
+    user_id = await _agent_owner_id(request, owner_user_id)
 
     def _get() -> AgentResponse:
         # Worker thread: config read + SOUL read must stay off the event loop.
+        if owner_user_id is not None:
+            return _agent_to_response(get_agent_store().get_definition(name, user_id=user_id))
         return _agent_to_response(load_agent_definition(name, user_id=user_id))
 
     try:
@@ -589,13 +665,14 @@ async def create_agent_endpoint(body: AgentCreateRequest, request: Request) -> A
     description="Update an existing custom agent's config and/or SOUL.md.",
 )
 @require_permission("agents", "write")
-async def update_agent(name: str, body: AgentUpdateRequest, request: Request) -> AgentResponse:
+async def update_agent(name: str, body: AgentUpdateRequest, request: Request, owner_user_id: str | None = None) -> AgentResponse:
     """Update an existing custom agent.
 
     Args:
         name: The agent name.
         body: The update request (all fields optional).
         request: The FastAPI request (used by the permission decorator).
+        owner_user_id: Account whose own agent an administrator updates.
 
     Returns:
         The updated agent details.
@@ -606,13 +683,13 @@ async def update_agent(name: str, body: AgentUpdateRequest, request: Request) ->
     _require_agents_api_enabled()
     _validate_agent_name(name)
     name = _normalize_agent_name(name)
-    user_id = get_effective_user_id()
+    user_id = await _agent_owner_id(request, owner_user_id)
 
     try:
-        # Only the caller's own agent: the loaders would also return a shared one.
+        # Only the owner's own agent: the loaders would also return a shared one.
         agent_cfg = await asyncio.to_thread(lambda: get_agent_store().get(name, user_id=user_id))
     except FileNotFoundError:
-        await _raise_not_owned(name, user_id)
+        await _raise_not_owned(name, user_id, selected=owner_user_id is not None)
     except Exception as e:
         logger.error(f"Failed to update agent '{name}': {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to update agent")
@@ -707,6 +784,9 @@ async def update_agent(name: str, body: AgentUpdateRequest, request: Request) ->
 
             def _update_agent() -> None:
                 get_agent_store().update(name, updated, body.soul, user_id=user_id, must_exist=True)
+                # Set in the worker: the write also lands when the client disconnects.
+                if owner_user_id is not None:
+                    request.state.agent_change_committed = True
 
             await run_drained_write("Update agent", _update_agent, (FileNotFoundError,))
 
@@ -722,7 +802,7 @@ async def update_agent(name: str, body: AgentUpdateRequest, request: Request) ->
         raise
     except FileNotFoundError:
         # Deleted since the read above.
-        await _raise_not_owned(name, user_id)
+        await _raise_not_owned(name, user_id, selected=owner_user_id is not None)
     except Exception as e:
         logger.error(f"Failed to update agent '{name}': {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to update agent")
@@ -892,11 +972,13 @@ async def update_user_profile(body: UserProfileUpdateRequest, request: Request) 
     description="Delete a custom agent and all its files (config, SOUL.md, memory).",
 )
 @require_permission("agents", "write")
-async def delete_agent(name: str, request: Request) -> None:
+async def delete_agent(name: str, request: Request, owner_user_id: str | None = None) -> None:
     """Delete a custom agent.
 
     Args:
         name: The agent name.
+        request: The FastAPI request.
+        owner_user_id: Account whose own agent an administrator deletes.
 
     Raises:
         HTTPException: 404 if no per-user copy exists; 409 if only a legacy
@@ -905,14 +987,21 @@ async def delete_agent(name: str, request: Request) -> None:
     _require_agents_api_enabled()
     _validate_agent_name(name)
     name = _normalize_agent_name(name)
-    user_id = get_effective_user_id()
+    user_id = await _agent_owner_id(request, owner_user_id)
 
-    await _reject_shared_agent(name, user_id)
+    if owner_user_id is None:
+        await _reject_shared_agent(name, user_id)
+
+    def _delete() -> AgentDeleteOutcome:
+        outcome = _delete_agent_with_memory_cancel(name, user_id)
+        if owner_user_id is not None:
+            request.state.agent_change_committed = outcome == "deleted"
+        return outcome
 
     try:
         # Off the event loop: resolve store + cancel → delete → cancel-on-success
         # (get_agent_store / memory manager do blocking config and FS I/O).
-        outcome = await run_drained_write("Delete agent", _delete_agent_with_memory_cancel, (), name, user_id)
+        outcome = await run_drained_write("Delete agent", _delete)
     except Exception as e:
         logger.error(f"Failed to delete agent '{name}': {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to delete agent")

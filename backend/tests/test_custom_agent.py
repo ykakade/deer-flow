@@ -950,6 +950,154 @@ class TestAgentsAPI:
             with patch.object(agents_router, "get_agent_store", return_value=FileAgentStore()):
                 assert agent_client.put("/api/agents/own/shares", json=body).status_code == 409
 
+    @pytest.fixture(params=["file", "db"])
+    def admin_client(self, agent_client, request, tmp_path):
+        """An interactive administrator, and account ``client.owner`` that owns ``reviewer``."""
+        from uuid import uuid4
+
+        from _router_auth_helpers import make_authed_test_app
+        from sqlalchemy import create_engine
+
+        import app.gateway.routers.agents as agents_router
+        from app.gateway.auth.models import User
+        from app.gateway.auth_disabled import AUTH_SOURCE_SESSION
+        from deerflow.persistence.agents.sql import SqlAgentStore
+        from deerflow.persistence.models import AgentRow, AgentShareRow, UserGroupRow, UserRow
+
+        store = FileAgentStore()
+        if request.param == "db":
+            url = f"sqlite:///{tmp_path}/admin.db"
+            engine = create_engine(url)
+            for table in (UserRow, UserGroupRow, AgentRow, AgentShareRow):
+                table.__table__.create(engine)
+            engine.dispose()
+            store = SqlAgentStore(url)
+
+        admin = User(email="operator@example.com", system_role="admin")
+        # A disabled account: its agents still have to be manageable.
+        owner = User(id=uuid4(), email="owner@example.com", disabled=True)
+        users = {str(user.id): user for user in (admin, owner)}
+        caller = SimpleNamespace(user=admin, source=AUTH_SOURCE_SESSION)
+        lookup = AsyncMock(side_effect=users.get)
+        app = make_authed_test_app(user_factory=lambda: caller.user, bind_current_user=True)
+
+        @app.middleware("http")
+        async def mark_source(request, call_next):
+            request.state.auth_source = caller.source
+            return await call_next(request)
+
+        app.include_router(agents_router.router)
+        with (
+            patch.object(agents_router, "get_agent_store", return_value=store),
+            patch("deerflow.persistence.agents.get_agent_store", return_value=store),
+            patch.object(agents_router, "get_user_repository", return_value=SimpleNamespace(get_user_by_id=lookup)),
+            TestClient(app) as client,
+        ):
+            client.store, client.caller, client.lookup = store, caller, lookup
+            client.admin, client.owner = str(admin.id), str(owner.id)
+            store.create("reviewer", {"name": "reviewer", "description": "theirs", "github": {"bindings": [{"repo": "acme/app"}]}}, "Owner soul", user_id=client.owner)
+            store.create("reviewer", {"name": "reviewer", "description": "mine"}, "Admin soul", user_id=client.admin)
+            store.create("operators", {"name": "operators"}, "", user_id=client.admin)
+            yield client
+
+    def test_admin_manages_only_the_selected_owners_agents(self, admin_client, caplog):
+        client, store = admin_client, admin_client.store
+        caplog.set_level("INFO", logger="app.gateway.routers.agents")
+        params = {"owner_user_id": client.owner}
+
+        assert [agent["name"] for agent in client.get("/api/agents").json()["agents"]] == ["operators", "reviewer"]
+        listed = client.get("/api/agents", params=params).json()["agents"]
+        assert [(agent["name"], agent["description"], agent["soul"]) for agent in listed] == [("reviewer", "theirs", None)]
+        detail = client.get("/api/agents/reviewer", params=params).json()
+        assert detail == {**listed[0], "soul": "Owner soul"}
+
+        updated = client.put("/api/agents/reviewer", params=params, json={"model": "deepseek-v3"})
+        assert updated.status_code == 200, updated.text
+        assert updated.json() == {**detail, "model": "deepseek-v3"}
+        assert store.get("reviewer", user_id=client.owner).github.bindings[0].repo == "acme/app"
+        assert store.get("reviewer", user_id=client.admin).model is None
+
+        # The administrator's own agent is not reachable through the selected account.
+        for method, body in (("GET", None), ("PUT", {"soul": "x"}), ("DELETE", None)):
+            assert client.request(method, "/api/agents/operators", params=params, json=body).status_code == 404
+        assert not store.exists("operators", user_id=client.owner)
+
+        with patch("app.gateway.routers.agents.get_memory_manager") as memory:
+            assert client.delete("/api/agents/reviewer", params=params).status_code == 204
+        assert {call.kwargs["user_id"] for call in memory.return_value.cancel_by_agent.call_args_list} == {client.owner}
+        assert client.get("/api/agents", params=params).json() == {"agents": []}
+        assert store.get_soul("reviewer", user_id=client.admin) == "Admin soul"
+
+        audit = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Agent owner selection")]
+        assert len(audit) == 8
+        assert all(f"actor={client.admin} owner={client.owner}" in line for line in audit)
+        assert [line.split("action=")[1].split()[0] for line in audit if "committed=True" in line] == ["update_agent", "delete_agent"]
+        assert sum("status=404 committed=False" in line for line in audit) == 3
+        assert "Owner soul" not in caplog.text
+
+    @pytest.mark.parametrize(("role", "source"), [("user", "session"), ("admin", "pat"), ("admin", "internal"), ("admin", "auth_disabled")])
+    def test_owner_selection_requires_an_interactive_admin(self, admin_client, role, source):
+        client = admin_client
+        client.caller.user = client.caller.user.model_copy(update={"system_role": role})
+        client.caller.source = source
+        for method, path, body in (("GET", "", None), ("GET", "/reviewer", None), ("PUT", "/reviewer", {"soul": "x"}), ("DELETE", "/reviewer", None)):
+            response = client.request(method, "/api/agents" + path, params={"owner_user_id": client.owner}, json=body)
+            assert response.status_code == 403, response.text
+        client.lookup.assert_not_awaited()
+        assert client.store.get_soul("reviewer", user_id=client.owner) == "Owner soul"
+
+    def test_owner_selection_still_requires_the_route_permission(self, admin_client, monkeypatch):
+        monkeypatch.setattr("_router_auth_helpers._STUB_PERMISSIONS", ["agents:read"])
+        params = {"owner_user_id": admin_client.owner}
+        assert admin_client.get("/api/agents/reviewer", params=params).status_code == 200
+        assert admin_client.delete("/api/agents/reviewer", params=params).status_code == 403
+        assert admin_client.store.exists("reviewer", user_id=admin_client.owner)
+
+    def test_owner_selector_never_falls_back_to_the_callers_agent(self, admin_client):
+        client, url = admin_client, "/api/agents/reviewer"
+        invalid = ["", "default", "../other"]
+        for params in [*({"owner_user_id": value} for value in invalid), [("owner_user_id", client.owner)] * 2]:
+            assert client.delete(url, params=params).status_code == 422
+        assert client.delete(url, params={"owner_user_id": "00000000-0000-0000-0000-000000000001"}).status_code == 404
+
+        client.lookup.side_effect = RuntimeError("database at /srv/secret is down")
+        unavailable = client.delete(url, params={"owner_user_id": client.owner})
+        assert unavailable.status_code == 503 and "secret" not in unavailable.text
+
+        # Routes without owner support refuse the selector instead of ignoring it.
+        package = {"format": "deerflow.custom-agent", "version": 1, "agent": {"name": "copy"}}
+        for method, path, body in (
+            ("POST", "/api/agents", {"name": "copy"}),
+            ("POST", "/api/agents/import", package),
+            ("GET", "/api/agents/reviewer/export", None),
+            ("GET", "/api/agents/reviewer/shares", None),
+            ("PUT", "/api/agents/reviewer/shares", {"shares": []}),
+            ("PUT", "/api/user-profile", {"content": "x"}),
+        ):
+            assert client.request(method, path, params={"owner_user_id": client.owner}, json=body).status_code == 422, path
+        for user_id in (client.admin, client.owner):
+            assert client.store.exists("reviewer", user_id=user_id)
+            assert not client.store.exists("copy", user_id=user_id)
+
+    @pytest.mark.parametrize("admin_client", ["db"], indirect=True)
+    def test_owner_selection_leaves_out_agents_shared_with_that_account(self, admin_client):
+        from deerflow.persistence.agents import AgentShare
+        from deerflow.persistence.models import UserGroupRow, UserRow
+
+        client, store = admin_client, admin_client.store
+        with store._Session.begin() as session:
+            session.add_all([UserRow(id=client.admin, email="a@example.com", system_role="admin"), UserRow(id=client.owner, email="o@example.com")])
+            session.flush()
+            session.add(UserGroupRow(user_id=client.owner, provider="keycloak", group_name="/team"))
+        store.set_shares("operators", [AgentShare("keycloak", "/team")], user_id=client.admin)
+        assert store.get_shared("operators", user_id=client.owner) is not None
+
+        params = {"owner_user_id": client.owner}
+        assert [agent["name"] for agent in client.get("/api/agents", params=params).json()["agents"]] == ["reviewer"]
+        for method, body in (("GET", None), ("PUT", {"soul": "x"}), ("DELETE", None)):
+            assert client.request(method, "/api/agents/operators", params=params, json=body).status_code == 404
+        assert client.store.exists("operators", user_id=client.admin)
+
     @pytest.mark.parametrize("display_name", ["x" * 150, 123, "\u200b" * 3])
     def test_invalid_stored_display_name_falls_back_in_api(self, agent_client, display_name):
         from deerflow.persistence.agents.file import FileAgentStore
