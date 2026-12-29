@@ -3,6 +3,7 @@
 import pytest
 from langchain_core.tools import StructuredTool
 
+from deerflow.tools.builtins import tool_search as search_module
 from deerflow.tools.builtins.tool_search import DeferredToolCatalog, build_tool_search_tool
 
 
@@ -71,6 +72,50 @@ def test_keywords_do_not_change_legacy_required_name_or_regex():
     assert catalog.search("notebook jupyter") == []
     assert catalog.search("jupyter.*notebook") == [tool]
     assert catalog.search("+jupyter notebook") == [tool]
+
+
+def test_required_name_ranks_plain_words_by_keyword_before_the_cap():
+    # Issue #10041: as one regex, "create issue" matches no candidate, so catalog
+    # order and the five-result cap dropped the last tool.
+    others = tuple(make_tool(f"github_{name}") for name in ("list_repos", "get_user", "merge_pull", "fork_repo", "star_repo", "list_tags"))
+    target = make_tool("github_create_issue")
+    catalog = DeferredToolCatalog((*others, target))
+    for query in ("+github create issue", "+github ISSUE create", "+GitHub  create\tissue"):
+        assert catalog.search(query) == [target, *others[:4]]
+
+
+def test_required_name_orders_by_coverage_then_name_hits_then_catalog():
+    unmatched = make_tool("github_star_repo")
+    partial = make_tool("github_issue", "issue issue issue")
+    described = make_tool("github_open", "Create an issue")
+    mixed = make_tool("github_create", "Open an issue")
+    named = make_tool("github_create_issue")
+    excluded = make_tool("gitlab_create_issue", "Not a github tool")
+    catalog = DeferredToolCatalog((unmatched, partial, described, mixed, named, excluded))
+    assert catalog.search("+github create issue") == [named, mixed, described, partial, unmatched]
+
+
+def test_required_name_keeps_candidates_when_no_word_matches():
+    tools = tuple(make_tool(f"github_{i}") for i in range(7))
+    catalog = DeferredToolCatalog((make_tool("slack_send"), *tools))
+    assert catalog.search("+github unrelated words") == list(tools[:5])
+    assert catalog.search("+missing github") == []
+
+
+@pytest.mark.parametrize("char", list(r".^$*+?{}[]\|()"))
+def test_required_name_keeps_regex_ranking_for_metacharacters(char, monkeypatch):
+    patterns = []
+    compile_regex = search_module._compile_catalog_regex
+    monkeypatch.setattr(search_module, "_compile_catalog_regex", lambda pattern: patterns.append(pattern) or compile_regex(pattern))
+    tool = make_tool("github_create_issue")
+    assert DeferredToolCatalog((tool,)).search(f"+github issue{char}") == [tool]
+    assert patterns == [f"issue{char}"]
+
+
+def test_required_name_regex_alternation_still_ranks_by_occurrences():
+    once = make_tool("github_issue")
+    twice = make_tool("github_create_issue")
+    assert DeferredToolCatalog((once, twice)).search("+github create|issue") == [twice, once]
 
 
 def test_keywords_promote_full_schema_through_tool_call():

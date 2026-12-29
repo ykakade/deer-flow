@@ -21,7 +21,7 @@ import html
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from time import monotonic
@@ -47,6 +47,7 @@ MAX_REGEX_FIELD_CHARS = 65_536
 REGEX_QUERY_TIMEOUT_SECONDS = 0.1
 MAX_KEYWORD_QUERY_CHARS = 256
 MAX_KEYWORD_QUERY_TERMS = 16
+REGEX_METACHARACTERS = frozenset(r".^$*+?{}[]\|()")
 
 
 class ToolSearchLimitError(ValueError):
@@ -148,6 +149,11 @@ class DeferredToolCatalog:
             required = parts[0].lower()
             candidates = [t for t in self.tools if required in t.name.lower()]
             if len(parts) > 1:
+                if REGEX_METACHARACTERS.isdisjoint(parts[1]):
+                    # Plain words are ranking hints, not a contiguous phrase. The
+                    # required name already matched, so keep candidates that match
+                    # none of them behind the ones that do.
+                    return _rank_catalog_keywords(parts[1], candidates, include_unmatched=True)
                 deadline = monotonic() + REGEX_QUERY_TIMEOUT_SECONDS
                 compiled = _compile_catalog_regex(parts[1])
                 try:
@@ -174,12 +180,15 @@ class DeferredToolCatalog:
         return [t for _, t in scored][:MAX_RESULTS]
 
 
-def _rank_catalog_keywords(query: str, tools: tuple[BaseTool, ...]) -> list[BaseTool]:
+def _rank_catalog_keywords(query: str, tools: Sequence[BaseTool], *, include_unmatched: bool = False) -> list[BaseTool]:
     """Rank literal terms by coverage, then name hits, preserving catalog ties.
 
     Bound the query before case folding or splitting. Unlike skill intent
     search, punctuation stays literal so tool names such as ``c++`` and dotted
     namespaces remain searchable without interpreting model text as regex.
+
+    ``include_unmatched`` ranks tools that match no term last instead of
+    dropping them.
     """
     terms = tuple(dict.fromkeys(query[:MAX_KEYWORD_QUERY_CHARS].casefold().split()))[:MAX_KEYWORD_QUERY_TERMS]
     if not terms:
@@ -190,7 +199,7 @@ def _rank_catalog_keywords(query: str, tools: tuple[BaseTool, ...]) -> list[Base
         description = (candidate.description or "").casefold()
         name_hits = sum(term in name for term in terms)
         coverage = sum(term in name or term in description for term in terms)
-        if coverage:
+        if coverage or include_unmatched:
             scored.append(((coverage, name_hits), candidate))
     scored.sort(key=lambda item: item[0], reverse=True)
     return [candidate for _, candidate in scored[:MAX_RESULTS]]
@@ -251,7 +260,9 @@ def build_tool_search_tool(catalog: DeferredToolCatalog) -> BaseTool:
             characters after the prefix and at most 16 unique whitespace-separated
             terms, case-insensitively. Punctuation is literal; ties keep catalog order.
           - "jupyter.*notebook" -- regex on name and description, name matches first
-          - "+slack send" -- require "slack" in the name, rank by the remaining regex
+          - "+slack send" -- require "slack" in the name, rank by the
+            remaining words like keywords:, or as a regex if they contain any of
+            . ^ $ * + ? { } [ ] \\ | ( ). Tools matching no ranking term come last.
         Queries without a prefix keep regex semantics (invalid regex is literal).
         Regex patterns are capped at 256 characters; each name or description
         at 65,536 characters. Regex searches share a 100 ms budget across candidates
