@@ -69,6 +69,10 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
 
 - **Validate before you stop anything.** `serve.sh` resolves the bind host and
   config first, so a bad value cannot tear down a running stack.
+- **`serve.sh --stop` checks the ports before it claims success.** `lsof` is
+  optional on Linux: without it, listeners and process ownership come from
+  `/proc`. Stop exits nonzero while a service port is held by a DeerFlow process
+  or by one it cannot identify. A listener known to be unrelated is left alone.
 - **`down` resolves the Compose paths before runtime setup.** Keep directory
   creation, config seeding and secret checks on the build and start paths so
   unavailable mounts cannot prevent teardown.

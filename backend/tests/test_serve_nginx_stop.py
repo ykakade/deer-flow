@@ -1,9 +1,17 @@
-"""Regression coverage for #3758: macOS nginx argv rewriting broke make stop."""
+"""Regression coverage for ``make stop``.
+
+#3758: macOS nginx argv rewriting hid nginx from the stop path.
+#10000: without lsof on Linux, services kept running behind a success message.
+"""
 
 from __future__ import annotations
 
 import shlex
+import shutil
+import socket
 import subprocess
+import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -123,3 +131,134 @@ def test_repo_nginx_pid_rejects_unowned_or_non_nginx_processes(
         repo_root=tmp_path / "deer-flow",
         deerflow_pid=deerflow_pid,
     )
+
+
+linux_only = pytest.mark.skipif(not Path("/proc/net/tcp").exists(), reason="reads listeners from Linux procfs")
+
+_LISTENER = """
+import socket, sys
+family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+with socket.socket(family) as server:
+    server.bind((sys.argv[1], 0))
+    server.listen()
+    print(server.getsockname()[1], flush=True)
+    sys.stdin.read()
+"""
+_STOP_TOOLS = ("awk", "bash", "cat", "dirname", "grep", "ls", "pgrep", "ps", "sed", "sleep", "sort", "tail", "tr")
+_SERVICE_PORTS = ("8001", "3000", "2026")
+
+Listen = Callable[..., tuple[subprocess.Popen, str]]
+
+
+@pytest.fixture
+def listen() -> Iterator[Listen]:
+    """Start real listeners on free ports, and reap any that a test leaves alive."""
+    processes: list[subprocess.Popen] = []
+
+    def start(cwd: Path, host: str = "127.0.0.1") -> tuple[subprocess.Popen, str]:
+        cwd.mkdir(parents=True, exist_ok=True)
+        process = subprocess.Popen([sys.executable, "-c", _LISTENER, host], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        processes.append(process)
+        assert process.stdout is not None
+        port = process.stdout.readline().strip()
+        assert port, "listener did not start"
+        return process, port
+
+    yield start
+    for process in processes:
+        process.kill()
+        process.communicate()
+
+
+def _free_port() -> str:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return str(probe.getsockname()[1])
+
+
+def _stop_without_lsof(tmp_path: Path, ports: list[str], *, tools: tuple[str, ...] = (), prelude: str = "") -> subprocess.CompletedProcess[str]:
+    """Run the real ``serve.sh --stop`` against ``ports`` with no lsof on PATH."""
+    scripts = tmp_path / "checkout" / "scripts"
+    scripts.mkdir(parents=True)
+    source = SERVE_SH.read_text(encoding="utf-8")
+    # Real service ports could belong to a developer's running stack.
+    for service_port, port in zip(_SERVICE_PORTS, ports, strict=True):
+        source = source.replace(service_port, port)
+    (scripts / "serve.sh").write_text(source, encoding="utf-8")
+    (scripts / "cleanup-containers.sh").write_text("exit 0\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in (*_STOP_TOOLS, *tools):
+        found = shutil.which(tool)
+        if found is None:
+            pytest.skip(f"{tool} is not installed")
+        (bin_dir / tool).symlink_to(found)
+
+    script = f'sleep() {{ command sleep 0.05; }}\n{prelude}\nsource "$@"\n'
+    return subprocess.run(
+        [require_script_bash(), "-c", script, "stop-test", str(scripts / "serve.sh"), "--stop"],
+        cwd=scripts.parent,
+        env={"PATH": str(bin_dir)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def _ipv6_loopback() -> str:
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return "127.0.0.1"
+    return "::1"
+
+
+@linux_only
+@pytest.mark.parametrize("tools", [("ss",), ()], ids=["with-ss", "procfs-only"])
+def test_stop_without_lsof_releases_every_service_port(tmp_path: Path, listen: Listen, tools: tuple[str, ...]) -> None:
+    checkout = tmp_path / "checkout"
+    services = [listen(checkout / "backend"), listen(checkout / "frontend", _ipv6_loopback()), listen(checkout / "docker")]
+
+    result = _stop_without_lsof(tmp_path, [port for _, port in services], tools=tools)
+
+    assert result.returncode == 0, result.stderr
+    assert "All services stopped" in result.stdout
+    for process, _ in services:
+        assert process.wait(timeout=5) != 0
+
+
+@linux_only
+def test_stop_without_lsof_leaves_unrelated_listener_running(tmp_path: Path, listen: Listen) -> None:
+    service, service_port = listen(tmp_path / "checkout" / "backend")
+    # A sibling whose path starts with the checkout path is still not ours.
+    unrelated, unrelated_port = listen(tmp_path / "checkout-notes" / "app")
+
+    result = _stop_without_lsof(tmp_path, [service_port, unrelated_port, _free_port()])
+
+    assert result.returncode == 0, result.stderr
+    assert service.wait(timeout=5) != 0
+    assert unrelated.poll() is None
+
+
+@linux_only
+@pytest.mark.parametrize(
+    ("prelude", "problem"),
+    [
+        # Another user's /proc entries are unreadable, so no PID can be found.
+        ("ls() { return 2; }", "Port {port} is still in use, but its process could not be identified."),
+        ("kill() { return 1; }", "Port {port} is still held by DeerFlow process {pid}."),
+    ],
+    ids=["unidentified", "survives-kill"],
+)
+def test_stop_fails_while_a_service_port_is_still_held(tmp_path: Path, listen: Listen, prelude: str, problem: str) -> None:
+    process, port = listen(tmp_path / "checkout" / "backend")
+
+    result = _stop_without_lsof(tmp_path, [port, _free_port(), _free_port()], prelude=prelude)
+
+    assert process.poll() is None
+    assert result.returncode == 1
+    assert "All services stopped" not in result.stdout
+    assert problem.format(port=port, pid=process.pid) in result.stderr

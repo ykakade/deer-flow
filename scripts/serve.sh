@@ -111,6 +111,47 @@ DEERFLOW_ROOTS="$(
     } | awk 'NF && !seen[$0]++ {print length($0)"\t"$0}' | sort -rn | sed 's/^[0-9]*\t//'
 )"
 
+# Files PID has open, plus its cwd and executable, one per line. lsof is an
+# optional package on Linux, so read the same links from /proc without it.
+_pid_files() {
+    local pid=$1
+
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -b -w -p "$pid" 2>/dev/null
+        return
+    fi
+    [ -d "/proc/$pid/fd" ] || return 1
+    # Part of the output is still useful when a file closes during the listing.
+    ls -l "/proc/$pid/cwd" "/proc/$pid/exe" "/proc/$pid/fd/" 2>/dev/null || true
+}
+
+# Socket inodes listening on PORT, from the kernel's TCP tables (Linux only).
+_proc_listener_inodes() {
+    [ -r /proc/net/tcp ] || return 0
+    # tcp6 is missing when IPv6 is disabled. State 0A is LISTEN.
+    cat /proc/net/tcp /proc/net/tcp6 2>/dev/null |
+        awk -v port="$(printf '%04X' "$1")" '$4 == "0A" && $2 ~ (":" port "$") {print $10}'
+}
+
+# PIDs listening on PORT, one per line. Prints nothing for a listener this user
+# may not inspect, with lsof as well as with /proc.
+_listener_pids() {
+    local port=$1 inodes
+
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true
+        return 0
+    fi
+    inodes=$(_proc_listener_inodes "$port" | tr '\n' ' ')
+    [ -n "$inodes" ] || return 0
+    # One ls for all processes: a "/proc/PID/fd/:" header, then "N -> socket:[INODE]".
+    { ls -l /proc/[0-9]*/fd/ 2>/dev/null || true; } | awk -v inodes="$inodes" '
+        BEGIN { n = split(inodes, list, " "); for (i = 1; i <= n; i++) want["socket:[" list[i] "]"] = 1 }
+        /^\/proc\/[0-9]+\/fd\/:$/ { split($0, part, "/"); pid = part[3]; next }
+        ($NF in want) && !seen[pid]++ { print pid }
+    '
+}
+
 # True if PID has an open file/cwd under any deer-flow worktree root. The
 # trailing slash keeps a sibling dir like ".../deer-flow-notes" from matching
 # the ".../deer-flow" root.
@@ -126,7 +167,7 @@ _is_deerflow_pid() {
         return 0
     fi
 
-    files=$(lsof -b -w -p "$pid" 2>/dev/null) || return 1
+    files=$(_pid_files "$pid") || return 1
     while IFS= read -r root; do
         [ -n "$root" ] || continue
         case "$files" in
@@ -141,9 +182,9 @@ _is_deerflow_pid() {
 _report_reclaimed_ports() {
     local port pid files root owner
     for port in 8001 3000 2026; do
-        for pid in $(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null); do
+        for pid in $(_listener_pids "$port"); do
             _is_deerflow_pid "$pid" || continue
-            files=$(lsof -b -w -p "$pid" 2>/dev/null)
+            files=$(_pid_files "$pid")
             case "$files" in *"$REPO_ROOT"/*) continue ;; esac  # this worktree — normal
             owner=""
             while IFS= read -r root; do
@@ -187,7 +228,7 @@ _kill_repo_port() {
                 *) pids="$pids $pid" ;;
             esac
         fi
-    done < <(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true)
+    done < <(_listener_pids "$port")
 
     if [ -n "$pids" ]; then
         kill -9 $pids 2>/dev/null || true
@@ -213,6 +254,11 @@ _is_port_listening() {
         if netstat -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|[.:])${port}$"; then
             return 0
         fi
+    fi
+
+    # A minimal Linux install can have none of these tools.
+    if ! command -v lsof >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then
+        [ -n "$(_proc_listener_inodes "$port")" ] && return 0
     fi
 
     return 1
@@ -268,6 +314,48 @@ _kill_repo_nginx() {
     fi
 }
 
+# Say why PORT keeps stop_all from claiming success, or print nothing when it is
+# free or held only by processes outside every deer-flow worktree.
+_port_stop_problem() {
+    local port=$1 pid pids
+
+    _is_port_listening "$port" || return 0
+    pids=$(_listener_pids "$port")
+    if [ -z "$pids" ]; then
+        echo "Port $port is still in use, but its process could not be identified."
+        return 0
+    fi
+    for pid in $pids; do
+        if _is_deerflow_pid "$pid"; then
+            echo "Port $port is still held by DeerFlow process $pid."
+            return 0
+        fi
+    done
+}
+
+# Check the result instead of trusting the kills: a service that could not be
+# found or signalled must not be reported as stopped.
+_verify_services_stopped() {
+    local attempt port problem problems
+
+    # A killed process can hold its socket for a moment.
+    for attempt in 1 2 3 4 5; do
+        problems=""
+        for port in 8001 3000 2026; do
+            problem=$(_port_stop_problem "$port")
+            [ -z "$problem" ] || problems="$problems  $problem"$'\n'
+        done
+        [ -n "$problems" ] || return 0
+        [ "$attempt" = 5 ] || sleep 1
+    done
+
+    echo "✗ Some services may still be running:" >&2
+    printf '%s' "$problems" >&2
+    echo "  Find the process with 'sudo ss -ltnp' or 'sudo lsof -nP -iTCP -sTCP:LISTEN', then stop it manually." >&2
+    return 1
+}
+
+# Returns 1 if a service port is still held by DeerFlow or by an unknown process.
 stop_all() {
     echo "Stopping all services..."
     _report_reclaimed_ports
@@ -289,6 +377,7 @@ stop_all() {
     _kill_repo_port 3000
     _kill_repo_port 2026
     bash ./scripts/cleanup-containers.sh deer-flow-sandbox 2>/dev/null || true
+    _verify_services_stopped || return 1
     echo "✓ All services stopped"
 }
 
@@ -317,7 +406,7 @@ fi
 # ── Action routing ───────────────────────────────────────────────────────────
 
 if [ "$ACTION" = "stop" ]; then
-    stop_all
+    stop_all || exit 1
     exit 0
 fi
 
@@ -338,8 +427,9 @@ elif [ ! -f "${DEER_FLOW_PROJECT_ROOT:-$REPO_ROOT}/config.yaml" ] && \
 fi
 
 ALREADY_STOPPED=false
+# When starting, run_service reports the port that is still in use.
 if [ "$ACTION" = "restart" ]; then
-    stop_all
+    stop_all || true
     sleep 1
     ALREADY_STOPPED=true
 fi
@@ -409,7 +499,7 @@ fi
 # ── Stop existing services (skip if restart already did it) ──────────────────
 
 if ! $ALREADY_STOPPED; then
-    stop_all
+    stop_all || true
     sleep 1
 fi
 
@@ -511,7 +601,7 @@ cleanup() {
     local status="${1:-0}"
     trap - INT TERM
     echo ""
-    stop_all
+    stop_all || true
     exit "$status"
 }
 
