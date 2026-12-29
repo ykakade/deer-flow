@@ -47,6 +47,7 @@ MAX_REGEX_FIELD_CHARS = 65_536
 REGEX_QUERY_TIMEOUT_SECONDS = 0.1
 MAX_KEYWORD_QUERY_CHARS = 256
 MAX_KEYWORD_QUERY_TERMS = 16
+REGEX_METACHARACTERS = frozenset(r".^$*+?{}[]\|()")
 
 
 class ToolSearchLimitError(ValueError):
@@ -157,6 +158,16 @@ class DeferredToolCatalog:
                 _remaining_regex_time(deadline)
             return candidates[:MAX_RESULTS]
 
+        if query.startswith("regex:"):
+            query = query[len("regex:") :].strip()
+            if not query:
+                return []
+        elif query in self.names:
+            # A registered ID can itself contain regex punctuation (e.g. a dot).
+            return [t for t in self.tools if t.name == query]
+        elif REGEX_METACHARACTERS.isdisjoint(query):
+            return _rank_catalog_keywords(query, self.tools)
+
         deadline = monotonic() + REGEX_QUERY_TIMEOUT_SECONDS
         compiled = _compile_catalog_regex(query)
         scored: list[tuple[int, BaseTool]] = []
@@ -188,8 +199,10 @@ def _rank_catalog_keywords(query: str, tools: tuple[BaseTool, ...]) -> list[Base
     for candidate in tools:
         name = candidate.name.casefold()
         description = (candidate.description or "").casefold()
+        source = get_mcp_source(candidate)
+        server = source["server_name"].casefold() if source else None
         name_hits = sum(term in name for term in terms)
-        coverage = sum(term in name or term in description for term in terms)
+        coverage = sum(term in name or term in description or term == server for term in terms)
         if coverage:
             scored.append(((coverage, name_hits), candidate))
     scored.sort(key=lambda item: item[0], reverse=True)
@@ -244,15 +257,19 @@ def build_tool_search_tool(catalog: DeferredToolCatalog) -> BaseTool:
         against the deferred tools and returns the matched tools complete schemas;
         once returned, a tool becomes callable.
 
-        Query forms:
-          - "select:Read,Edit" -- fetch these exact tools by name
-          - "keywords:notebook jupyter" -- literal terms in any order; rank by
-            term coverage, then name hits; up to 5 matches. Uses the first 256
-            characters after the prefix and at most 16 unique whitespace-separated
-            terms, case-insensitively. Punctuation is literal; ties keep catalog order.
-          - "jupyter.*notebook" -- regex on name and description, name matches first
-          - "+slack send" -- require "slack" in the name, rank by the remaining regex
-        Queries without a prefix keep regex semantics (invalid regex is literal).
+        Use an exact case-sensitive tool ID to fetch that tool alone, or enter
+        keywords like "game new users" in any order. Terms match names and
+        descriptions or a whole server name, ignoring case. More distinct terms
+        win, then more name hits, then catalog order. Keyword search uses the
+        first 256 characters and up to 16 unique whitespace-separated terms.
+
+        Ranked searches return up to 5 matches.
+          - "select:Read,Edit" fetches all listed exact IDs without a cap.
+          - "keywords:c++ editor" keeps punctuation literal.
+          - "regex:new users" matches a contiguous phrase. Patterns such as
+            "jupyter.*notebook" also work without the prefix. Regex matches
+            names first, then names with descriptions. Invalid patterns are literal.
+          - "+slack send" requires "slack" in the name and ranks by the remaining regex.
         Regex patterns are capped at 256 characters; each name or description
         at 65,536 characters. Regex searches share a 100 ms budget across candidates
         and ranking. Prefer keywords: or select: for broad catalogs.

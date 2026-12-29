@@ -41,14 +41,14 @@ print('finished')
     assert "finished" in result.stdout
 
 
-@pytest.mark.parametrize("query", ["a" * (MAX_REGEX_PATTERN_CHARS + 1), "+aaa " + "a" * (MAX_REGEX_PATTERN_CHARS + 1)])
+@pytest.mark.parametrize("query", ["regex:" + "a" * (MAX_REGEX_PATTERN_CHARS + 1), "+aaa " + "a" * (MAX_REGEX_PATTERN_CHARS + 1)])
 def test_oversized_pattern_rejected_without_truncation(query):
     with pytest.raises(ToolSearchLimitError, match="character budget"):
         DeferredToolCatalog((make_tool(),)).search(query)
 
 
 @pytest.mark.parametrize("field", ["name", "description"])
-@pytest.mark.parametrize("query", ["a", "+aaa a"])
+@pytest.mark.parametrize("query", ["regex:a", "+aaa a"])
 def test_oversized_field_rejected_but_exact_selection_still_works(field, query, caplog):
     tool = make_tool(**{field: "a" * (MAX_REGEX_FIELD_CHARS + 1)})
     catalog = DeferredToolCatalog((tool,))
@@ -71,10 +71,12 @@ def test_keyword_search_bypasses_regex_limits(monkeypatch):
     monkeypatch.setattr(search_module, "_compile_catalog_regex", reject_regex_path)
     monkeypatch.setattr(search_module, "monotonic", reject_regex_path)
     tool = make_tool(description="a" * (MAX_REGEX_FIELD_CHARS + 1))
-    assert DeferredToolCatalog((tool,)).search("keywords:aaa") == [tool]
+    catalog = DeferredToolCatalog((tool,))
+    assert catalog.search("keywords:aaa") == [tool]
+    assert catalog.search("aaa") == [tool]
 
 
-@pytest.mark.parametrize("query", ["a", "+aaa a", "+aaa (?=a)"])
+@pytest.mark.parametrize("query", ["regex:a", "+aaa a", "+aaa (?=a)"])
 def test_query_uses_one_budget_across_candidates(monkeypatch, query):
     # Deterministic elapsed time: the second candidate crosses the deadline.
     ticks = iter([0, 0.01, 0.02, 0.03, 0.2] + [0.2] * 20)
@@ -87,7 +89,7 @@ def test_query_uses_one_budget_across_candidates(monkeypatch, query):
 def test_tool_reports_limit_without_promoting_partial_matches():
     catalog = DeferredToolCatalog((make_tool(), make_tool(description="a" * (MAX_REGEX_FIELD_CHARS + 1))))
     tool = build_tool_search_tool(catalog)
-    result = tool.invoke({"type": "tool_call", "name": "tool_search", "args": {"query": "aaa"}, "id": "tc-limit"})
+    result = tool.invoke({"type": "tool_call", "name": "tool_search", "args": {"query": "regex:aaa"}, "id": "tc-limit"})
     assert result.update["promoted"] == {"catalog_hash": catalog.hash, "names": []}
     message = result.update["messages"][0]
     assert "Tool search stopped:" in message.content
@@ -100,7 +102,7 @@ def test_oversized_description_reports_source_and_actionable_retry(caplog):
     tag_mcp_tool(oversized, server_name="catalog-server", transport="stdio")
     catalog = DeferredToolCatalog((make_tool(), oversized))
     tool = build_tool_search_tool(catalog)
-    result = tool.invoke({"type": "tool_call", "name": "tool_search", "args": {"query": "aaa"}, "id": "tc-field-limit"})
+    result = tool.invoke({"type": "tool_call", "name": "tool_search", "args": {"query": "regex:aaa"}, "id": "tc-field-limit"})
     assert result.update["promoted"]["names"] == []
     content = result.update["messages"][0].content
     assert "mcp_catalog_lookup" in content
@@ -123,6 +125,7 @@ def test_tool_description_exposes_regex_limits_and_alternatives():
     assert "256" in description
     assert "100 ms" in description
     assert "65,536" in description
+    assert "regex:" in description
     assert "keywords:" in description
     assert "select:" in description
 

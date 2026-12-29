@@ -111,9 +111,26 @@ including when a server configuration is edited at the same time.
 
 `extensions_config.json` accepts UTF-8 with or without a leading byte-order mark (BOM), including files saved as UTF-8 with BOM by an editor.
 
-When deferred MCP tool discovery is enabled, `tool_search` supports opt-in literal keyword queries such as `keywords:notebook jupyter`. Keywords match names and descriptions in any order, ranked by distinct term coverage and then name hits; ties retain catalog order. This mode uses the first 256 characters after the prefix and at most 16 unique whitespace-separated terms, returning up to five tools. Punctuation stays literal. Bare queries and `+required` ranking keep their existing regular-expression semantics; `select:tool_a,tool_b` still fetches all exact, case-sensitive name matches.
+When deferred MCP discovery is enabled, `tool_search` first checks a bare query
+for an exact, case-sensitive tool ID. A match returns only that tool, even if
+the ID contains a dot. Otherwise, ordinary text searches for keywords in any
+order. For example, `game new users` can find `get_new_users` when its
+description mentions the game.
 
-Bare regex queries match the tool name on its own, so `_search$` finds tools such as `alpha_search`. Name matches rank ahead of matches found only in the combined name and description.
+Keywords match parts of names and descriptions or the entire MCP server name
+from source metadata, ignoring case. This works even if tool names omit the
+server prefix. Tools that match more distinct terms rank first. More hits in
+the tool name break ties, followed by catalog order. Search uses the first 256
+characters and up to 16 unique whitespace-separated terms.
+
+Ranked searches return up to five tools. Use these query forms for more control.
+
+- `keywords:c++ editor` treats punctuation literally.
+- `regex:new users` matches the words together in that order. Patterns with
+  regex metacharacters, such as `_search$`, also work without the prefix.
+  Regex matches in the name rank ahead of matches in the combined name and description.
+- `+slack send` requires `slack` in the name and ranks matches by the remaining regex.
+- `select:tool_a,tool_b` returns all exact, case-sensitive matches without a cap.
 
 MCP routing metadata describes tool capabilities as advisory context. Matching a keyword in user text does not reveal a deferred schema or establish that the user requested a tool. The agent selects appropriate tools via `tool_search`; the legacy `auto_promote_top_k` configuration is accepted but does not trigger automatic promotion.
 
