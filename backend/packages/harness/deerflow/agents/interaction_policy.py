@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from deerflow.subagents.config import SubagentConfig
 
 ASK_CLARIFICATION_TOOL_NAME = "ask_clarification"
+MCP_SIGN_IN_TOOL_NAME = "request_mcp_sign_in"
 
 
 class RunInteractionMode(StrEnum):
@@ -67,7 +68,7 @@ class RunInteractionPolicy:
     def disabled_tool_names(self) -> frozenset[str]:
         if self.allows_clarification:
             return frozenset()
-        return frozenset({ASK_CLARIFICATION_TOOL_NAME})
+        return frozenset({ASK_CLARIFICATION_TOOL_NAME, MCP_SIGN_IN_TOOL_NAME})
 
     def apply_to_subagent(self, config: SubagentConfig) -> SubagentConfig:
         """Snapshot unattended guidance and tool restrictions for child execution."""

@@ -404,10 +404,14 @@ def get_available_tools(
                     deployment_tools = filter_mcp_server_names(deployment_tools, selected)
                 mcp_tools = deployment_tools
                 mcp_tools.extend(personal_tools)
-                if mcp_browser_user and any(server.uses_browser_oauth for server in extensions_config.get_enabled_mcp_servers().values()):
+                browser_servers = [name for name, server in extensions_config.get_enabled_mcp_servers().items() if server.uses_browser_oauth and (selected is None or name in selected)] if mcp_browser_user else []
+                if browser_servers:
+                    from deerflow.mcp.sign_in import build_mcp_sign_in_tool
                     from deerflow.mcp.tools import get_browser_mcp_tools
 
-                    mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
+                    sign_in_required: list[str] = []
+                    mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected, sign_in_required=sign_in_required))
+                    builtin_tools.append(build_mcp_sign_in_tool(browser_servers, sign_in_required))
         except ImportError:
             if mcp_discovery_status is not None:
                 mcp_discovery_status["complete"] = False

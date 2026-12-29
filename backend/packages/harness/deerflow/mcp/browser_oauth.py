@@ -44,6 +44,10 @@ class _InvalidGrant(BrowserOAuthError):
     pass
 
 
+class McpSignInRequired(ToolException):
+    """The caller has no usable grant, and signing in would create one."""
+
+
 def _https(value) -> httpx.URL:
     url = httpx.URL(str(value))
     if url.scheme != "https" or not url.host or url.userinfo or url.fragment:
@@ -135,7 +139,7 @@ async def _metadata(client, urls, model, expected_origin):
     raise BrowserOAuthError("Could not discover OAuth metadata for the configured MCP server.")
 
 
-async def begin_connection(name, server, owner, browser_binding, state):
+async def begin_connection(name, server, owner, browser_binding, state, *, return_path: str | None = None):
     oauth = server.user_oauth
     async with asyncio.timeout(20), httpx.AsyncClient(transport=_transport(server, resource_only=False), follow_redirects=False, trust_env=False, timeout=5) as client:
         # No credential on the probe. Real Streamable HTTP servers may reply with an SSE stream;
@@ -175,7 +179,7 @@ async def begin_connection(name, server, owner, browser_binding, state):
         if scope:
             params["scope"] = scope
         key = oauth_store.McpOAuthTokenKey.for_delegated(name, owner)
-        await asyncio.to_thread(_store().begin_delegated, key, fingerprint=browser_grant_fingerprint(server), state=state, browser_binding=browser_binding, code_verifier=pkce.code_verifier, context=context)
+        await asyncio.to_thread(_store().begin_delegated, key, fingerprint=browser_grant_fingerprint(server), state=state, browser_binding=browser_binding, code_verifier=pkce.code_verifier, context=context, return_path=return_path)
         return str(authorize.copy_merge_params(params))
 
 
@@ -244,14 +248,14 @@ async def _call_token(name, server, owner, expected_epoch, rejected_token):
     while time.monotonic() < deadline:
         grant = await asyncio.to_thread(store.get_delegated, key, fingerprint=fp)
         if grant is None or expected_epoch is not None and grant.grant_epoch != expected_epoch:
-            raise ToolException(_CONNECT)
+            raise McpSignInRequired(_CONNECT)
         current = grant.token
         rejected = rejected_token is not None and secrets.compare_digest(current.access_token or "", rejected_token)
         if current.access_token and not rejected and (current.expires_at is None or current.expires_at > datetime.now(UTC)):
             return current.access_token, grant.grant_epoch
         if not current.refresh_token:
             if await asyncio.to_thread(store.mark_delegated_reconnect, key, expected_epoch=grant.grant_epoch, expected_version=grant.version):
-                raise ToolException(_CONNECT)
+                raise McpSignInRequired(_CONNECT)
             continue
         lease = await asyncio.to_thread(store.claim, key, fingerprint=fp, expected_version=grant.version, grant_epoch=grant.grant_epoch)
         if not lease:
@@ -275,10 +279,10 @@ async def _call_token(name, server, owner, expected_epoch, rejected_token):
             )
             if saved:
                 return token.access_token, grant.grant_epoch
-            raise ToolException(_CONNECT)
+            raise McpSignInRequired(_CONNECT)
         except _InvalidGrant:
             await asyncio.to_thread(store.disconnect_delegated, key, expected_epoch=grant.grant_epoch, lease_owner=lease)
-            raise ToolException(_CONNECT) from None
+            raise McpSignInRequired(_CONNECT) from None
         finally:
             await asyncio.to_thread(store.release, key, lease)
     raise ToolException(_UNAVAILABLE)

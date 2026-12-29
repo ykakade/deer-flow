@@ -1199,6 +1199,24 @@ configuration, you can still disconnect your saved grant in My MCP connections.
 Foreground lead-agent chat supports these connections. Subagents,
 scheduled runs, IM, and other background runs use their existing credential modes.
 
+You can also sign in from the conversation. When a request needs a server that
+you are not signed in to, or whose access has ended, the agent pauses and shows a
+**Sign in to {server} to continue** card:
+
+- **Connect** opens the identity provider in the same tab. The callback returns to
+  the same conversation, and the agent continues with your request.
+- If sign-in fails or is cancelled, the card stays open and offers **Retry**.
+- **Not now** continues without the server. The agent cannot ask again for that
+  server until you send another message.
+- If you connect in another tab or in Capability Center, the card shows
+  **Connected** and waits for you to choose **Continue**.
+
+The agent asks only for servers in its plugin selection. The model receives the
+server names and your answer. The authorization URL, code and tokens stay between
+the browser and the Gateway. The Gateway builds the return path from your own
+conversation record and stores it with the sign-in attempt, so the browser cannot
+choose the redirect target.
+
 This mode requires SQLite or PostgreSQL and the existing credentials key.
 Multiple Gateway hosts need shared PostgreSQL and the same credentials key.
 A server using browser authorization has a single authorization source: omit

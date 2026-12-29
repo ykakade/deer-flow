@@ -1,7 +1,7 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
 import {
-  extractHumanInputRequest,
+  extractHumanInputRequestsBySource,
   type HumanInputOption,
   type HumanInputRequest,
 } from "@/core/messages/human-input";
@@ -13,12 +13,6 @@ export const COMPUTER_TAKEOVER_SOURCE = "computer_takeover";
 const COMPUTER_TOOL_PREFIX = "computer_";
 
 export type ComputerTakeoverOptionId = "done" | "cancel";
-
-export function isComputerTakeoverRequest(
-  request: HumanInputRequest | null | undefined,
-): request is HumanInputRequest {
-  return request?.source === COMPUTER_TAKEOVER_SOURCE;
-}
 
 /** The backend-supplied option with this id, which carries the answer text. */
 export function findComputerTakeoverOption(
@@ -32,16 +26,7 @@ export function findComputerTakeoverOption(
 export function extractComputerTakeoverRequests(
   messages: readonly Message[],
 ): HumanInputRequest[] {
-  const requests: HumanInputRequest[] = [];
-  const seen = new Set<string>();
-  for (const message of messages) {
-    const request = extractHumanInputRequest(message);
-    if (isComputerTakeoverRequest(request) && !seen.has(request.request_id)) {
-      seen.add(request.request_id);
-      requests.push(request);
-    }
-  }
-  return requests;
+  return extractHumanInputRequestsBySource(messages, COMPUTER_TAKEOVER_SOURCE);
 }
 
 /**

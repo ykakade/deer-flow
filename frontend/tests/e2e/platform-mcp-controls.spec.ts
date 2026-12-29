@@ -368,3 +368,121 @@ test("administrators add, edit and delete shared MCP using the existing editor",
   ]);
   expect(writes).toEqual([]);
 });
+
+for (const chat of [
+  { name: "chat", path: "/workspace/chats", agent: undefined },
+  {
+    name: "agent chat",
+    path: "/workspace/agents/test-agent/chats",
+    agent: "test-agent",
+  },
+]) {
+  test(`signing in from a ${chat.name} returns to it and resumes the request once`, async ({
+    page,
+  }, testInfo) => {
+    const threadId = "00000000-0000-0000-0000-000000009931";
+    const request = {
+      version: 1,
+      kind: "human_input_request",
+      source: "mcp_sign_in",
+      request_id: "mcp-sign-in:call-1:abc",
+      tool_call_id: "call-1",
+      server_key: "logs",
+      title: "Sign-in required",
+      question: "Sign in to logs to continue",
+      input_mode: "single_choice",
+      options: [
+        { id: "connected", label: "Continue", value: "I signed in." },
+        { id: "skip", label: "Not now", value: "Not now." },
+      ],
+    };
+    mockLangGraphAPI(page, {
+      agents: chat.agent
+        ? [{ name: chat.agent, description: "", system_prompt: "" }]
+        : [],
+      threads: [
+        {
+          thread_id: threadId,
+          title: "Logs",
+          agent_name: chat.agent,
+          messages: [
+            { type: "human", id: "human-1", content: "Show my logs" },
+            {
+              type: "ai",
+              id: "ai-1",
+              content: "",
+              tool_calls: [
+                {
+                  id: "call-1",
+                  name: "request_mcp_sign_in",
+                  args: { server_name: "logs" },
+                },
+              ],
+            },
+            {
+              type: "tool",
+              id: request.request_id,
+              name: "request_mcp_sign_in",
+              tool_call_id: "call-1",
+              content: "Waiting for the user to sign in.",
+              artifact: { human_input: request },
+            },
+          ],
+        },
+      ],
+    });
+    let status = "disconnected";
+    await page.route("**/api/mcp/user-oauth", (route) =>
+      route.fulfill({
+        json: {
+          connections: [
+            { server_key: "logs", display_name: "Log tools", status },
+          ],
+        },
+      }),
+    );
+    await page.route("**/api/mcp/user-oauth/logs/connect", (route) => {
+      expect(route.request().postDataJSON()).toEqual({ thread_id: threadId });
+      return route.fulfill({
+        json: { authorization_url: "https://provider.example.test/authorize" },
+      });
+    });
+    let attempts = 0;
+    await page.route("https://provider.example.test/authorize", (route) => {
+      attempts += 1;
+      const result = attempts === 1 ? "failed" : "connected";
+      if (result === "connected") status = "connected";
+      return route.fulfill({
+        status: 303,
+        headers: {
+          location: new URL(
+            `${chat.path}/${threadId}?mcp_oauth=${result}&mcp_server=logs`,
+            page.url(),
+          ).href,
+        },
+      });
+    });
+    const runs: Record<string, unknown>[] = [];
+    page.on("request", (sent) => {
+      if (sent.method() === "POST" && sent.url().endsWith("/runs/stream")) {
+        runs.push(sent.postDataJSON() as Record<string, unknown>);
+      }
+    });
+
+    await page.goto(`${chat.path}/${threadId}`);
+    const card = page.getByTestId("mcp-sign-in-card");
+    await expect(card).toContainText("Sign in to Log tools to continue");
+    await page.screenshot({ path: testInfo.outputPath("mcp-sign-in.png") });
+    await card.getByRole("button", { name: "Connect" }).click();
+    await expect(card.getByRole("alert")).toHaveText(
+      "Sign-in did not finish. Try again.",
+    );
+    expect(runs).toHaveLength(0);
+
+    await card.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByText("Hello from DeerFlow!")).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`${chat.path}/${threadId}$`));
+    expect(runs).toHaveLength(1);
+    expect(JSON.stringify(runs[0])).toContain('"option_id":"connected"');
+  });
+}

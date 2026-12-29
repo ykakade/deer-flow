@@ -224,6 +224,15 @@ export const zhCN: Translations = {
         removed: "此服务器已停用用户授权。",
         unavailable: "连接不可用，请联系管理员。",
       },
+      signIn: {
+        title: (name) => `登录 ${name} 以继续`,
+        instructions: "登录后将返回此会话，智能体会继续处理你的请求。",
+        failed: "登录未完成，请重试。",
+        notNow: "暂不登录",
+        continue: "继续",
+        retry: "重试",
+        answeredSkip: "未登录，已继续",
+      },
     },
     icon: {
       title: "插件图标",

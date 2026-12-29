@@ -1624,13 +1624,18 @@ async def _discover_and_wrap_prepared(
     return groups
 
 
-async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: Collection[str] | None = None) -> list[BaseTool]:
-    """Discover as the signed-in lead agent, without publishing to the shared cache."""
+async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: Collection[str] | None = None, *, sign_in_required: list[str] | None = None) -> list[BaseTool]:
+    """Discover as the signed-in lead agent, without publishing to the shared cache.
+
+    Names of servers that the owner has to sign in to are appended to
+    ``sign_in_required``. Servers that fail for another reason are not, because
+    signing in would not help.
+    """
     import httpx
     from langchain_core.tools import ToolException
 
     from deerflow.approvals.policy import digest
-    from deerflow.mcp.browser_oauth import browser_grant_fingerprint, get_browser_oauth_server, get_call_token, mcp_client_factory
+    from deerflow.mcp.browser_oauth import McpSignInRequired, browser_grant_fingerprint, get_browser_oauth_server, get_call_token, mcp_client_factory
     from deerflow.runtime.context_keys import MCP_BROWSER_USER_CONTEXT_KEY
 
     adapter = _load_mcp_adapter_symbols()
@@ -1654,6 +1659,10 @@ async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: 
         try:
             await check_current()
             _, epoch = await get_call_token(name, server, owner)
+        except McpSignInRequired:
+            if sign_in_required is not None:
+                sign_in_required.append(name)
+            return ()
         except ToolException:
             return ()
 

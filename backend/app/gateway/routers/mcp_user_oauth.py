@@ -5,6 +5,7 @@ import hashlib
 import logging
 import re
 import secrets
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -12,11 +13,12 @@ from pydantic import BaseModel
 
 from app.gateway.auth.session_cookie import ACCESS_TOKEN_COOKIE_NAME
 from app.gateway.csrf_middleware import is_secure_request
-from app.gateway.deps import get_current_user_from_request
+from app.gateway.deps import get_current_user_from_request, get_thread_store
 from app.gateway.routers.auth import require_session_source
 from deerflow.config.extensions_config import MCP_USER_OAUTH_CALLBACK_PATH
 from deerflow.mcp import browser_oauth as oauth
 from deerflow.mcp.oauth_store import McpOAuthTokenKey, McpOAuthTokenStoreUnavailable, get_mcp_oauth_token_store
+from deerflow.utils.thread_id import ThreadId
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/mcp/user-oauth", tags=["mcp"])
@@ -28,6 +30,11 @@ class Connection(BaseModel):
     server_key: str
     display_name: str
     status: str
+
+
+class ConnectRequest(BaseModel):
+    #: Conversation to return to after sign-in. Omit it to return to Capability Center.
+    thread_id: ThreadId | None = None
 
 
 class Connections(BaseModel):
@@ -92,13 +99,25 @@ async def list_connections(response: Response, owner: str = Depends(_owner)):
     return Connections(connections=await asyncio.to_thread(list_rows))
 
 
+async def _conversation_path(request: Request, thread_id: str, owner: str) -> str:
+    # Build the target from the owner's own record. The browser never supplies a
+    # path, so sign-in cannot become an open redirect.
+    thread = await get_thread_store(request).get(thread_id, user_id=owner)
+    if thread is None:
+        raise HTTPException(404, "Conversation not found.")
+    agent = (thread.get("metadata") or {}).get("agent_name")
+    prefix = f"/workspace/agents/{quote(agent, safe='')}" if isinstance(agent, str) and agent else "/workspace"
+    return f"{prefix}/chats/{thread_id}"
+
+
 @router.post("/{server_key}/connect")
-async def connect(server_key: str, request: Request, owner: str = Depends(_owner)):
+async def connect(server_key: str, request: Request, body: ConnectRequest | None = None, owner: str = Depends(_owner)):
     _store()
     server = await _server(server_key)
+    return_path = await _conversation_path(request, body.thread_id, owner) if body and body.thread_id else None
     state, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     try:
-        destination = await oauth.begin_connection(server_key, server, owner, _browser_binding(request, binding), state)
+        destination = await oauth.begin_connection(server_key, server, owner, _browser_binding(request, binding), state, return_path=return_path)
     except oauth.BrowserOAuthError as exc:
         raise HTTPException(502, str(exc)) from None
     except McpOAuthTokenStoreUnavailable:
@@ -117,6 +136,7 @@ async def callback(request: Request, owner: str = Depends(_owner)):
     cookie = "df_mcp_" + state if valid_state else ""
     binding = request.cookies.get(cookie) if cookie else None
     ok = False
+    attempt = None
     if binding:
         try:
             attempt = await asyncio.to_thread(_store().consume_delegated, state, owner_user_id=owner, browser_binding=_browser_binding(request, binding))
@@ -128,7 +148,13 @@ async def callback(request: Request, owner: str = Depends(_owner)):
         except Exception as exc:
             # Provider and storage exceptions may contain credentials.
             logger.warning("MCP user OAuth callback failed (%s)", type(exc).__name__)
-    response = RedirectResponse(_LANDING.format(status="connected" if ok else "failed"), status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    status = "connected" if ok else "failed"
+    # Without a claimed attempt there is no trusted conversation to return to.
+    if attempt is not None and attempt.return_path:
+        landing = f"{attempt.return_path}?{urlencode({'mcp_oauth': status, 'mcp_server': attempt.key.server_key})}"
+    else:
+        landing = _LANDING.format(status=status)
+    response = RedirectResponse(landing, status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
     if cookie:
         response.delete_cookie(cookie, path=MCP_USER_OAUTH_CALLBACK_PATH, httponly=True, samesite="lax", secure=is_secure_request(request))
     return response

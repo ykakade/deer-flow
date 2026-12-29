@@ -44,6 +44,7 @@ import {
 } from "@/core/computer/takeover";
 import { type WorkerReferencePayload } from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
+import { MCP_SIGN_IN_SOURCE } from "@/core/mcp/sign-in";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
 import {
   buildConversationChapters,
@@ -57,6 +58,7 @@ import {
 import {
   deriveHumanInputThreadState,
   extractHumanInputRequest,
+  extractHumanInputRequestsBySource,
   shouldClearPendingHumanInputOnThreadError,
   type HitlApprovalRequest,
   type HitlApprovalResponse,
@@ -137,6 +139,7 @@ import {
   createMarkdownLinkComponent,
   MessageArtifactPathsContext,
 } from "./markdown-link";
+import { MCPSignInCard } from "./mcp-sign-in-card";
 import { MessageGroup, getMessageGroupReasoningMessage } from "./message-group";
 import { MessageListItem } from "./message-list-item";
 import {
@@ -1385,18 +1388,25 @@ function MessageListContent({
       </div>
     );
   };
-  const renderComputerTakeoverCards = (groupMessages: Message[]) => {
-    const requests = extractComputerTakeoverRequests(groupMessages);
+  const renderToolRequestCards = (groupMessages: Message[]) => {
+    const requests = [
+      ...extractComputerTakeoverRequests(groupMessages),
+      ...extractHumanInputRequestsBySource(groupMessages, MCP_SIGN_IN_SOURCE),
+    ];
     if (requests.length === 0) {
       return null;
     }
     return requests.map((request) => {
+      const RequestCard =
+        request.source === MCP_SIGN_IN_SOURCE
+          ? MCPSignInCard
+          : ComputerTakeoverCard;
       const answeredResponse =
         humanInputState.answeredResponses.get(request.request_id) ?? null;
       const pending = pendingHumanInputRequestIds.has(request.request_id);
       return (
         <div className="mt-4" key={request.request_id}>
-          <ComputerTakeoverCard
+          <RequestCard
             answeredResponse={answeredResponse}
             disabled={
               thread.isLoading ||
@@ -1935,9 +1945,9 @@ function MessageListContent({
                       toolArtifacts={thread.values?.tool_artifacts}
                       awaitingApproval={awaitingApprovalForGroup}
                     />
-                    {/* The takeover result stays in its processing group, so
-                        its card renders after the group's steps. */}
-                    {renderComputerTakeoverCards(group.messages)}
+                    {/* These results stay in their processing group, so their
+                        cards render after the group's steps. */}
+                    {renderToolRequestCards(group.messages)}
                   </MessageArtifactPathsContext.Provider>
                   {renderTokenUsage({
                     messages: group.messages,

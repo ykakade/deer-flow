@@ -515,6 +515,7 @@ def build_middlewares(
     extensions=None,
     subagent_execution_capacity: int | None = None,
     computer_takeover_registered: bool = False,
+    mcp_sign_in_servers: Sequence[str] = (),
     model_fallbacks: Sequence[object] = (),
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
@@ -874,6 +875,11 @@ def build_middlewares(
         from deerflow.computer.middleware import ComputerTakeoverMiddleware
 
         middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
+
+    if mcp_sign_in_servers:
+        from deerflow.mcp.sign_in import McpSignInMiddleware
+
+        middlewares.append(McpSignInMiddleware(mcp_sign_in_servers))
 
     # Enforce the operator-facing turn budget at the model boundary. The
     # before_model check stops a looping model from borrowing the after_agent
@@ -1653,6 +1659,7 @@ def _assemble_lead_agent(
     )
     mcp_routing_hints_section = get_mcp_routing_hints_prompt_section(authorized_tools, deferred_names=setup.deferred_names)
     from deerflow.computer.middleware import COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY
+    from deerflow.mcp.sign_in import mcp_sign_in_servers
 
     has_computer_takeover_tool = any(
         getattr(tool, "name", None) == "computer_request_takeover" and isinstance(getattr(tool, "metadata", None), Mapping) and tool.metadata.get(COMPUTER_TAKEOVER_BUILTIN_METADATA_KEY) is True for tool in final_tools
@@ -1672,6 +1679,7 @@ def _assemble_lead_agent(
         skill_authorization=skill_authorization,
         subagent_execution_capacity=subagent_execution_capacity,
         computer_takeover_registered=has_computer_takeover_tool,
+        mcp_sign_in_servers=mcp_sign_in_servers(final_tools),
         model_fallbacks=model_fallbacks,
     )
     middlewares, declared_authorized = narrow_declared_tools(

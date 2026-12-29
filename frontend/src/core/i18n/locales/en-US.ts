@@ -240,6 +240,16 @@ export const enUS: Translations = {
         removed: "User authorization is no longer enabled for this server.",
         unavailable: "Connection unavailable. Contact your administrator.",
       },
+      signIn: {
+        title: (name) => `Sign in to ${name} to continue`,
+        instructions:
+          "You will return to this conversation, and the agent will continue with your request.",
+        failed: "Sign-in did not finish. Try again.",
+        notNow: "Not now",
+        continue: "Continue",
+        retry: "Retry",
+        answeredSkip: "Continued without signing in",
+      },
     },
     icon: {
       title: "Plugin icon",

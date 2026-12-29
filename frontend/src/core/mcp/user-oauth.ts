@@ -21,6 +21,11 @@ const connectionsResponse = z.object({
   ),
 });
 
+/** Configuration changes already invalidate the `mcpConfig` query family. */
+export function mcpUserConnectionsQueryKey(userId: string) {
+  return ["mcpConfig", "user-oauth", userId];
+}
+
 export async function loadMCPUserConnections(signal: AbortSignal) {
   const response = await fetch(`${getBackendBaseURL()}${path}`, { signal });
   // Auth-disabled deployments cannot establish user grants. An older Gateway
@@ -33,6 +38,8 @@ export async function loadMCPUserConnections(signal: AbortSignal) {
 export async function changeMCPUserConnection(
   serverKey: string,
   action: "connect" | "disconnect",
+  /** Conversation that the Gateway returns to after a connect. */
+  returnThreadId?: string,
 ) {
   const connect = action === "connect";
   const connectionURL = `${getBackendBaseURL()}${path}/${encodeURIComponent(serverKey)}`;
@@ -40,6 +47,12 @@ export async function changeMCPUserConnection(
     connect ? `${connectionURL}/connect` : connectionURL,
     {
       method: connect ? "POST" : "DELETE",
+      ...(connect && returnThreadId
+        ? {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ thread_id: returnThreadId }),
+          }
+        : {}),
     },
   );
   if (!response.ok) throw new Error("Could not change MCP connection");

@@ -38,6 +38,8 @@ export type HumanInputRequest = {
   source: "ask_clarification" | string;
   request_id: string;
   tool_call_id?: string;
+  /** Configured MCP server that a `mcp_sign_in` request is for. */
+  server_key?: string;
   clarification_type?: string;
   title?: string;
   question: string;
@@ -642,6 +644,9 @@ export function parseHumanInputRequest(
     ...(readOptionalString(value.tool_call_id)
       ? { tool_call_id: readOptionalString(value.tool_call_id) }
       : {}),
+    ...(readOptionalString(value.server_key)
+      ? { server_key: readOptionalString(value.server_key) }
+      : {}),
     ...(readOptionalString(value.clarification_type)
       ? { clarification_type: readOptionalString(value.clarification_type) }
       : {}),
@@ -712,6 +717,21 @@ export function extractHumanInputRequest(
     return null;
   }
   return parseHumanInputRequest(artifact.human_input);
+}
+
+/** Requests from one source carried by the tool messages of a message group. */
+export function extractHumanInputRequestsBySource(
+  messages: readonly Message[],
+  source: string,
+): HumanInputRequest[] {
+  const requests = new Map<string, HumanInputRequest>();
+  for (const message of messages) {
+    const request = extractHumanInputRequest(message);
+    if (request?.source === source && !requests.has(request.request_id)) {
+      requests.set(request.request_id, request);
+    }
+  }
+  return [...requests.values()];
 }
 
 export function extractHumanInputResponse(

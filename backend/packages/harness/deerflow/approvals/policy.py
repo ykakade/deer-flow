@@ -106,6 +106,7 @@ def is_routine_tool(descriptor: dict, tool: Any) -> bool:
         "deerflow.sandbox.tools:grep_tool",
         "deerflow.sandbox.tools:read_file_tool",
         "deerflow.tools.builtins.clarification_tool:ask_clarification_tool",
+        "deerflow.mcp.sign_in:request_mcp_sign_in",
         "deerflow.tools.builtins.task_tool:task_tool",
         "deerflow.tools.builtins.view_image_tool:_view_image",
         "deerflow.tools.builtins.present_file_tool:present_file_tool",

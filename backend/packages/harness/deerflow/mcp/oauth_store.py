@@ -108,6 +108,8 @@ class DelegatedOAuthAttempt:
     grant_epoch: int
     context: DelegatedOAuthContext
     code_verifier: str = field(repr=False)
+    #: Gateway-authored path that the callback redirects to.
+    return_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,9 @@ class DelegatedOAuthGrant:
     version: int
     context: DelegatedOAuthContext
     token: DelegatedOAuthToken
+
+
+_RETURN_PATH = "return_path"
 
 
 def _digest(value: str) -> str:
@@ -227,8 +232,11 @@ class McpOAuthTokenStore:
         code_verifier: str,
         context: DelegatedOAuthContext,
         ttl_seconds: int = 300,
+        return_path: str | None = None,
     ) -> int:
         """Begin the latest authorization attempt and invalidate the old grant."""
+        # The path belongs to this attempt only; the grant keeps the bare context.
+        attempt_context = asdict(context) | ({_RETURN_PATH: return_path} if return_path else {})
         verifier_enc = self._cipher().encrypt_text(code_verifier)
         return self._call(
             _server_subject(key),
@@ -240,7 +248,7 @@ class McpOAuthTokenStore:
                 state_digest=_digest(state),
                 browser_digest=_digest(browser_binding),
                 verifier_enc=verifier_enc,
-                context=json.dumps(asdict(context)),
+                context=json.dumps(attempt_context),
                 ttl_seconds=ttl_seconds,
             ),
         )
@@ -254,13 +262,16 @@ class McpOAuthTokenStore:
         )
         if attempt is None:
             return None
+        context = json.loads(attempt.grant_context)
+        return_path = context.pop(_RETURN_PATH, None)
         try:
             return DelegatedOAuthAttempt(
                 McpOAuthTokenKey.for_delegated(attempt.server_key, attempt.owner_user_id),
                 attempt.config_fingerprint,
                 attempt.grant_epoch,
-                DelegatedOAuthContext(**json.loads(attempt.grant_context)),
+                DelegatedOAuthContext(**context),
                 self._cipher().decrypt_text(attempt.verifier_enc),
+                return_path,
             )
         except CredentialsDecryptError:
             raise McpOAuthTokenKeyUnavailable("The MCP browser authorization cannot be decrypted") from None

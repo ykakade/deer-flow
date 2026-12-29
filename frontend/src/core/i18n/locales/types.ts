@@ -207,6 +207,15 @@ export interface Translations {
         removed: string;
         unavailable: string;
       };
+      signIn: {
+        title: (name: string) => string;
+        instructions: string;
+        failed: string;
+        notNow: string;
+        continue: string;
+        retry: string;
+        answeredSkip: string;
+      };
     };
     icon: {
       title: string;

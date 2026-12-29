@@ -2,6 +2,7 @@ import pytest
 
 from deerflow.agents.interaction_policy import (
     ASK_CLARIFICATION_TOOL_NAME,
+    MCP_SIGN_IN_TOOL_NAME,
     RunInteractionMode,
     RunInteractionPolicy,
     resolve_run_interaction_policy,
@@ -22,7 +23,7 @@ def test_scheduled_policy_disables_tool_and_uses_autonomous_guidance():
 
     assert policy.mode is RunInteractionMode.SCHEDULED
     assert not policy.allows_clarification
-    assert policy.disabled_tool_names == frozenset({ASK_CLARIFICATION_TOOL_NAME})
+    assert policy.disabled_tool_names == frozenset({ASK_CLARIFICATION_TOOL_NAME, MCP_SIGN_IN_TOOL_NAME})
     assert "MUST call ask_clarification" not in policy.clarification_system
     assert "minimal reversible assumptions" in policy.clarification_reminder
 

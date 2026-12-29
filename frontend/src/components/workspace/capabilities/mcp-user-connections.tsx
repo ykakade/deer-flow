@@ -7,6 +7,7 @@ import { useI18n } from "@/core/i18n/hooks";
 import {
   changeMCPUserConnection,
   loadMCPUserConnections,
+  mcpUserConnectionsQueryKey,
 } from "@/core/mcp/user-oauth";
 
 export function MCPUserConnections({
@@ -21,8 +22,7 @@ export function MCPUserConnections({
   const { t } = useI18n();
   const copy = t.capabilities.mcpConnections;
   const client = useQueryClient();
-  // Configuration changes already invalidate the MCP query family.
-  const queryKey = ["mcpConfig", "user-oauth", userId];
+  const queryKey = mcpUserConnectionsQueryKey(userId);
   const connections = useQuery({
     queryKey,
     queryFn: ({ signal }) => loadMCPUserConnections(signal),
